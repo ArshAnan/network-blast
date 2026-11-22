@@ -1,0 +1,13 @@
+# Build output
+*.o
+/bin/
+
+# Test files and experiment output
+*.bin
+*.out
+results/*.csv
+
+# Editors / OS
+.DS_Store
+.vscode/
+*.swp
