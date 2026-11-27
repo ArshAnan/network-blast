@@ -15,8 +15,11 @@
  *   DATA           uint8 nseg | nseg x (uint32 st_rec, uint32 end_rec)
  *                  | record bytes (total records x rec_size)
  *   IS_BLAST_OVER  uint32 m_st | uint32 m_fin
- *   REC_MISS       uint16 nranges | nranges x (uint32 st_rec, uint32 end_rec)
+ *   REC_MISS       uint32 m_st | uint32 m_fin | uint16 nranges
+ *                  | nranges x (uint32 st_rec, uint32 end_rec)
  *                  (nranges == 0 means "nothing missing")
+ *                  m_st/m_fin echo the IS_BLAST_OVER being answered; see
+ *                  struct rec_miss for why.
  *   DISCONNECT     (empty body)
  *
  * Ranges are INCLUSIVE: (5, 7) means records 5, 6, 7.
@@ -47,10 +50,16 @@
 #define PKT_HDR_LEN        5   /* type + seq */
 #define RANGE_WIRE_LEN     8   /* two uint32 */
 
+/* REC_MISS fixed part: m_st(4) + m_fin(4) + nranges(2).
+ * CHANGE (Step 0.3b): was just nranges(2); m_st/m_fin added to say which
+ * blast this REC_MISS answers (see struct rec_miss). */
+#define REC_MISS_FIXED_LEN 10
+
 /* Largest packet we will ever build or receive (fits in one UDP datagram). */
 #define MAX_PKT_SIZE \
-    (PKT_HDR_LEN + 2 + MAX_MISS_RANGES * RANGE_WIRE_LEN)
-/* DATA max = 5 + 1 + 16*8 + 16*1024 = 16518, smaller than REC_MISS max. */
+    (PKT_HDR_LEN + REC_MISS_FIXED_LEN + MAX_MISS_RANGES * RANGE_WIRE_LEN)
+/* REC_MISS max = 5 + 10 + 5000*8 = 40015.
+ * DATA max = 5 + 1 + 16*8 + 16*1024 = 16518, smaller than REC_MISS max. */
 
 /* ---- Packet types ---- */
 enum pkt_type {
@@ -94,7 +103,23 @@ struct blast_over {
     uint32_t m_fin;  /* last record of this blast (inclusive) */
 };
 
+/*
+ * CHANGE (Step 0.3b): REC_MISS now carries m_st/m_fin, copied from the
+ * IS_BLAST_OVER it answers.
+ *
+ * Why: UDP can delay and duplicate packets. If the sender times out and
+ * re-sends IS_BLAST_OVER for blast k, two REC_MISS replies may come back,
+ * and one can arrive late, while the sender is already on blast k+1. An
+ * EMPTY late reply would look like "blast k+1 complete", and the sender
+ * would move on without resending blast k+1's lost records -> corrupt file.
+ *
+ * Rule for the sender: ignore any REC_MISS whose (m_st, m_fin) does not
+ * match the IS_BLAST_OVER it is currently waiting on.
+ * Every missing range must lie inside [m_st, m_fin].
+ */
 struct rec_miss {
+    uint32_t         m_st;      /* echoed from IS_BLAST_OVER */
+    uint32_t         m_fin;     /* echoed from IS_BLAST_OVER */
     uint16_t         nranges;
     struct rec_range ranges[MAX_MISS_RANGES];
 };

@@ -87,10 +87,14 @@ static void test_rec_miss(void) {
     memset(&in, 0, sizeof in);
     in.type = PKT_REC_MISS;
     in.seq = 5;
+    /* CHANGE (Step 0.3b): REC_MISS echoes the blast it answers. */
+    in.u.rec_miss.m_st = 1;
+    in.u.rec_miss.m_fin = 50;
     in.u.rec_miss.nranges = 2;
     in.u.rec_miss.ranges[0] = (struct rec_range){5, 7};
     in.u.rec_miss.ranges[1] = (struct rec_range){42, 42};
     CHECK("REC_MISS", roundtrip() &&
+          out.u.rec_miss.m_st == 1 && out.u.rec_miss.m_fin == 50 &&
           out.u.rec_miss.nranges == 2 &&
           out.u.rec_miss.ranges[0].st_rec == 5 &&
           out.u.rec_miss.ranges[0].end_rec == 7 &&
@@ -100,7 +104,52 @@ static void test_rec_miss(void) {
     memset(&in, 0, sizeof in);
     in.type = PKT_REC_MISS;
     in.seq = 6;
-    CHECK("REC_MISS (empty)", roundtrip() && out.u.rec_miss.nranges == 0);
+    in.u.rec_miss.m_st = 1000;
+    in.u.rec_miss.m_fin = 1999;
+    CHECK("REC_MISS (empty)", roundtrip() &&
+          out.u.rec_miss.m_st == 1000 && out.u.rec_miss.m_fin == 1999 &&
+          out.u.rec_miss.nranges == 0);
+}
+
+/* Bad packets must be rejected, not silently accepted. */
+static void test_control_rejects(void) {
+    int n;
+
+    /* IS_BLAST_OVER with m_st > m_fin */
+    memset(&in, 0, sizeof in);
+    in.type = PKT_IS_BLAST_OVER;
+    in.u.blast_over = (struct blast_over){50, 10};
+    CHECK("reject IS_BLAST_OVER m_st > m_fin",
+          pkt_serialize(&in, buf, sizeof buf) < 0);
+
+    /* IS_BLAST_OVER truncated by one byte */
+    in.u.blast_over = (struct blast_over){10, 50};
+    n = pkt_serialize(&in, buf, sizeof buf);
+    CHECK("reject truncated IS_BLAST_OVER",
+          n > 0 && pkt_deserialize(buf, (size_t)n - 1, &out) < 0);
+
+    /* REC_MISS range outside its blast (CHANGE, Step 0.3b) */
+    memset(&in, 0, sizeof in);
+    in.type = PKT_REC_MISS;
+    in.u.rec_miss.m_st = 100;
+    in.u.rec_miss.m_fin = 199;
+    in.u.rec_miss.nranges = 1;
+    in.u.rec_miss.ranges[0] = (struct rec_range){150, 250};
+    CHECK("reject REC_MISS range outside blast",
+          pkt_serialize(&in, buf, sizeof buf) < 0);
+
+    /* REC_MISS ranges overlapping / out of order */
+    in.u.rec_miss.nranges = 2;
+    in.u.rec_miss.ranges[0] = (struct rec_range){120, 130};
+    in.u.rec_miss.ranges[1] = (struct rec_range){125, 140};
+    CHECK("reject REC_MISS overlapping ranges",
+          pkt_serialize(&in, buf, sizeof buf) < 0);
+
+    /* REC_MISS whose nranges claims more ranges than the bytes hold */
+    in.u.rec_miss.ranges[1] = (struct rec_range){140, 150};
+    n = pkt_serialize(&in, buf, sizeof buf);
+    CHECK("reject truncated REC_MISS",
+          n > 0 && pkt_deserialize(buf, (size_t)n - RANGE_WIRE_LEN, &out) < 0);
 }
 
 static void test_disconnect(void) {
@@ -116,6 +165,7 @@ int main(void) {
     test_data();
     test_blast_over();
     test_rec_miss();
+    test_control_rejects();
     test_disconnect();
     printf("\n%d failure(s)\n", failures);
     return failures ? 1 : 0;
