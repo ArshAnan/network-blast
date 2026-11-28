@@ -74,6 +74,77 @@ static void test_data(void) {
           memcmp(out.u.data.records, recs, sizeof recs) == 0);
 }
 
+/* Bad setup/data packets must be rejected too (Step 0.3a). */
+static void test_setup_data_rejects(void) {
+    static uint8_t recs[MAX_RECS_PER_PKT * 256];
+    int n;
+
+    /* FILE_HDR with a record size that is not 256/512/1024 */
+    memset(&in, 0, sizeof in);
+    in.type = PKT_FILE_HDR;
+    in.u.file_hdr.file_size = 100;
+    in.u.file_hdr.rec_size = 300;
+    in.u.file_hdr.proposed_m = 1000;
+    strcpy(in.u.file_hdr.filename, "f");
+    CHECK("reject FILE_HDR bad rec_size", pkt_serialize(&in, buf, sizeof buf) < 0);
+
+    /* FILE_HDR with M out of range */
+    in.u.file_hdr.rec_size = 256;
+    in.u.file_hdr.proposed_m = M_MAX + 1;
+    CHECK("reject FILE_HDR M > M_MAX", pkt_serialize(&in, buf, sizeof buf) < 0);
+
+    /* FILE_HDR with an empty filename */
+    in.u.file_hdr.proposed_m = 1000;
+    in.u.file_hdr.filename[0] = '\0';
+    CHECK("reject FILE_HDR empty filename", pkt_serialize(&in, buf, sizeof buf) < 0);
+
+    /* FILE_HDR truncated by one byte (name_len says more than is there) */
+    strcpy(in.u.file_hdr.filename, "name.bin");
+    n = pkt_serialize(&in, buf, sizeof buf);
+    CHECK("reject truncated FILE_HDR",
+          n > 0 && pkt_deserialize(buf, (size_t)n - 1, &out) < 0);
+
+    /* FILE_HDR_ACK with M below M_MIN */
+    memset(&in, 0, sizeof in);
+    in.type = PKT_FILE_HDR_ACK;
+    in.u.file_hdr_ack.agreed_m = M_MIN - 1;
+    CHECK("reject FILE_HDR_ACK M < M_MIN", pkt_serialize(&in, buf, sizeof buf) < 0);
+
+    /* DATA with no segments */
+    memset(&in, 0, sizeof in);
+    in.type = PKT_DATA;
+    in.u.data.rec_size = 256;
+    in.u.data.records = recs;
+    CHECK("reject DATA nseg = 0", pkt_serialize(&in, buf, sizeof buf) < 0);
+
+    /* DATA with more than MAX_RECS_PER_PKT records */
+    in.u.data.nseg = 1;
+    in.u.data.seg[0] = (struct rec_range){0, MAX_RECS_PER_PKT};
+    CHECK("reject DATA > 16 records", pkt_serialize(&in, buf, sizeof buf) < 0);
+
+    /* DATA with a huge segment that would overflow a naive count */
+    in.u.data.seg[0] = (struct rec_range){0, UINT32_MAX};
+    CHECK("reject DATA overflowing segment", pkt_serialize(&in, buf, sizeof buf) < 0);
+
+    /* DATA with overlapping segments */
+    in.u.data.nseg = 2;
+    in.u.data.seg[0] = (struct rec_range){10, 12};
+    in.u.data.seg[1] = (struct rec_range){12, 13};
+    CHECK("reject DATA overlapping segments", pkt_serialize(&in, buf, sizeof buf) < 0);
+
+    /* DATA missing its last record byte */
+    in.u.data.seg[1] = (struct rec_range){20, 21};
+    n = pkt_serialize(&in, buf, sizeof buf);
+    out.u.data.rec_size = 256;
+    CHECK("reject truncated DATA",
+          n > 0 && pkt_deserialize(buf, (size_t)n - 1, &out) < 0);
+
+    /* DATA parsed with the wrong record size: byte count no longer matches */
+    out.u.data.rec_size = 512;
+    CHECK("reject DATA with wrong rec_size",
+          n > 0 && pkt_deserialize(buf, (size_t)n, &out) < 0);
+}
+
 static void test_blast_over(void) {
     memset(&in, 0, sizeof in);
     in.type = PKT_IS_BLAST_OVER;
@@ -163,6 +234,7 @@ int main(void) {
     test_file_hdr();
     test_file_hdr_ack();
     test_data();
+    test_setup_data_rejects();
     test_blast_over();
     test_rec_miss();
     test_control_rejects();
