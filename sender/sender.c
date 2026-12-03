@@ -197,11 +197,18 @@ static int read_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin) {
     return 0;
 }
 
-/* Sleep until the monotonic clock reaches t_us (returns at once if past). */
+/* Sleep until the monotonic clock reaches t_us (returns at once if past).
+ * Uses relative nanosleep() because macOS has no clock_nanosleep(). */
 static void sleep_until_us(uint64_t t_us) {
-    struct timespec ts = { (time_t)(t_us / 1000000), (long)(t_us % 1000000) * 1000 };
-    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR)
-        ;
+    for (;;) {
+        uint64_t now = now_us();
+        if (now >= t_us)
+            return;
+        uint64_t d = t_us - now;
+        struct timespec ts = { (time_t)(d / 1000000), (long)(d % 1000000) * 1000 };
+        if (nanosleep(&ts, NULL) == 0)
+            return;   /* interrupted (EINTR): recompute what is left and sleep again */
+    }
 }
 
 /*
