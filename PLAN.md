@@ -68,7 +68,7 @@ At the end of each phase, meet and test the sender and receiver together. Tag th
   *Done when:* about half the packets are dropped at p = 0.5, and the same seed drops the same packets.
 - [x] **3K (Kritan)**: On `IS_BLAST_OVER`, the receiver scans the bitmap, compresses the gaps into ranges and sends `REC_MISS`. It re-answers duplicate `IS_BLAST_OVER`s.
   *Done when:* the printed missing ranges are correct when packets are dropped.
-- [ ] **3A-2 (Arsh)**: The sender handles `REC_MISS`. It builds multi-segment `DATA` packets for only the missing ranges, resends them, then sends `IS_BLAST_OVER` again. It retransmits `IS_BLAST_OVER` on timeout and loops until `REC_MISS` comes back empty.
+- [x] **3A-2 (Arsh)**: The sender handles `REC_MISS`. It builds multi-segment `DATA` packets for only the missing ranges, resends them, then sends `IS_BLAST_OVER` again. It retransmits `IS_BLAST_OVER` on timeout and loops until `REC_MISS` comes back empty.
   *Done when:* a small file sent at p = 5% has a matching md5.
 
 ## Phase 4: Full file + teardown (Sun Nov 30 – Mon Dec 1)

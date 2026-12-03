@@ -64,4 +64,21 @@ uint32_t bitmap_size(const struct bitmap *b);
  */
 int      bitmap_missing(const struct bitmap *b, struct rec_range *out, uint32_t max);
 
+/*
+ * Step 3A-2: walk a sorted, disjoint list of record ranges one DATA packet
+ * at a time. range_cursor_next() takes the next max_recs records (or fewer
+ * at the end) in order and describes them as segments: each run of
+ * consecutive records is one segment, so a packet can mix pieces of several
+ * ranges. seg must have room for max_recs entries. Returns the number of
+ * records taken (0 when the list is used up) and sets *nseg.
+ */
+struct range_cursor {
+    const struct rec_range *r;
+    uint32_t n, i;     /* list, its length, current range */
+    uint64_t next;     /* next record to take from range i */
+};
+void     range_cursor_init(struct range_cursor *c, const struct rec_range *r, uint32_t n);
+uint32_t range_cursor_next(struct range_cursor *c, uint32_t max_recs,
+                           struct rec_range *seg, uint8_t *nseg);
+
 #endif /* BLAST_BLAST_H */

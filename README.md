@@ -21,6 +21,7 @@ tests/test_packet.c round-trip tests for every packet type
 tests/test_blast.c  unit tests for blast.c
 tests/test_garbler.c unit tests for the garbler
 tests/e2e_single_blast.sh  sender -> receiver over loopback, compares md5
+tests/e2e_loss.sh   same, with the garbler dropping packets on both sides
 ```
 
 ## Build and run
@@ -29,7 +30,7 @@ tests/e2e_single_blast.sh  sender -> receiver over loopback, compares md5
 make            # builds bin/sender and bin/receiver
 make test       # unit tests + end-to-end test
 make unit       # unit tests only
-make e2e        # end-to-end transfers over 127.0.0.1 only
+make e2e        # end-to-end transfers over 127.0.0.1, without and with packet loss
 make clean
 ```
 
@@ -51,4 +52,6 @@ and is printed at startup, so a run can be repeated. Both programs print how man
 the garbler dropped when they exit.
 
 The receiver prints each REC_MISS it sends: how many records of the blast it has and the
-missing ranges (the first 10, or all of them with `-v`).
+missing ranges (the first 10, or all of them with `-v`). The sender resends exactly those
+records, packing short ranges together into DATA packets, and asks again until nothing
+is missing (Step 3A-2). It prints each round and a summary when the blast is complete.

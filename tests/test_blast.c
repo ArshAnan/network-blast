@@ -163,12 +163,97 @@ static void test_missing(void) {
     bitmap_free(&b);
 }
 
+/* ---- Step 3A-2: range_cursor (packing DATA packets) ---- */
+
+static void test_cursor(void) {
+    struct range_cursor c;
+    struct rec_range seg[MAX_RECS_PER_PKT];
+    uint8_t nseg;
+
+    /* First send of a blast: one range of 977 records -> 61 x 16 + 1. */
+    struct rec_range whole[] = {{0, 976}};
+    range_cursor_init(&c, whole, 1);
+    int pkts = 0, ok = 1;
+    uint32_t k, last = 0;
+    while ((k = range_cursor_next(&c, MAX_RECS_PER_PKT, seg, &nseg)) > 0) {
+        ok &= nseg == 1 && seg[0].st_rec == (uint32_t)pkts * 16 && seg[0].end_rec - seg[0].st_rec + 1 == k;
+        last = k;
+        pkts++;
+    }
+    CHECK("cursor: one range = one-segment packets of 16", ok && pkts == 62 && last == 1);
+
+    /* Scattered gaps share packets. */
+    struct rec_range gaps[] = {{0, 0}, {5, 7}, {100, 100}, {198, 199}, {300, 330}};
+    range_cursor_init(&c, gaps, 5);
+    k = range_cursor_next(&c, MAX_RECS_PER_PKT, seg, &nseg);
+    CHECK("cursor: packet 1 packs 5 segments, 16 records",
+          k == 16 && nseg == 5 && seg[0].st_rec == 0 && seg[0].end_rec == 0 &&
+          seg[1].st_rec == 5 && seg[1].end_rec == 7 && seg[2].st_rec == 100 &&
+          seg[3].st_rec == 198 && seg[3].end_rec == 199 &&
+          seg[4].st_rec == 300 && seg[4].end_rec == 308);
+    k = range_cursor_next(&c, MAX_RECS_PER_PKT, seg, &nseg);
+    CHECK("cursor: packet 2 continues the split range",
+          k == 16 && nseg == 1 && seg[0].st_rec == 309 && seg[0].end_rec == 324);
+    k = range_cursor_next(&c, MAX_RECS_PER_PKT, seg, &nseg);
+    CHECK("cursor: packet 3 has the rest",
+          k == 6 && nseg == 1 && seg[0].st_rec == 325 && seg[0].end_rec == 330);
+    CHECK("cursor: then done", range_cursor_next(&c, MAX_RECS_PER_PKT, seg, &nseg) == 0);
+
+    /* 16 single-record gaps fill one packet with 16 segments. */
+    struct rec_range singles[17];
+    for (int i = 0; i < 17; i++)
+        singles[i] = (struct rec_range){(uint32_t)i * 2, (uint32_t)i * 2};
+    range_cursor_init(&c, singles, 17);
+    k = range_cursor_next(&c, MAX_RECS_PER_PKT, seg, &nseg);
+    CHECK("cursor: 16 single records = 16 segments", k == 16 && nseg == 16 && seg[15].st_rec == 30);
+    k = range_cursor_next(&c, MAX_RECS_PER_PKT, seg, &nseg);
+    CHECK("cursor: 17th single record in its own packet", k == 1 && nseg == 1 && seg[0].st_rec == 32);
+
+    range_cursor_init(&c, NULL, 0);
+    CHECK("cursor: empty list", range_cursor_next(&c, MAX_RECS_PER_PKT, seg, &nseg) == 0);
+
+    /* Random range lists: packets must cover exactly the listed records, in
+     * order, with <= 16 records and ascending, in-range segments. */
+    srand(3);
+    ok = 1;
+    static struct rec_range list[600];
+    for (int t = 0; t < 2000 && ok; t++) {
+        uint32_t n = 0, r = (uint32_t)(rand() % 5);
+        while (n < 600 && r < 9000) {
+            uint32_t len = 1 + (uint32_t)rand() % (rand() % 4 ? 3 : 40);
+            list[n++] = (struct rec_range){r, r + len - 1};
+            r += len + 1 + (uint32_t)rand() % 20;
+            if (rand() % 50 == 0)
+                break;
+        }
+        uint32_t li = 0, lnext = n ? list[0].st_rec : 0;   /* expected next record */
+        range_cursor_init(&c, list, n);
+        while (ok && (k = range_cursor_next(&c, MAX_RECS_PER_PKT, seg, &nseg)) > 0) {
+            uint32_t sum = 0;
+            ok &= k <= MAX_RECS_PER_PKT && nseg >= 1;
+            for (int i = 0; i < nseg && ok; i++) {
+                ok &= seg[i].st_rec <= seg[i].end_rec && (i == 0 || seg[i].st_rec > seg[i - 1].end_rec);
+                for (uint32_t x = seg[i].st_rec; x <= seg[i].end_rec && ok; x++) {
+                    ok &= li < n && x == lnext;
+                    if (++lnext > list[li].end_rec && ++li < n)
+                        lnext = list[li].st_rec;
+                }
+                sum += seg[i].end_rec - seg[i].st_rec + 1;
+            }
+            ok &= sum == k;
+        }
+        ok &= li == n;
+    }
+    CHECK("cursor: 2000 random range lists packed exactly", ok);
+}
+
 int main(void) {
     test_file_nrecs();
     test_rec_len();
     test_blast_bounds();
     test_bitmap();
     test_missing();
+    test_cursor();
     printf("\n%d failure(s)\n", failures);
     return failures ? 1 : 0;
 }

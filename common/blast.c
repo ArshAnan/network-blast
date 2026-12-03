@@ -108,6 +108,31 @@ int bitmap_missing(const struct bitmap *b, struct rec_range *out, uint32_t max) 
     return (int)n;
 }
 
+void range_cursor_init(struct range_cursor *c, const struct rec_range *r, uint32_t n) {
+    c->r = r;
+    c->n = n;
+    c->i = 0;
+    c->next = n ? r[0].st_rec : 0;
+}
+
+uint32_t range_cursor_next(struct range_cursor *c, uint32_t max_recs,
+                           struct rec_range *seg, uint8_t *nseg) {
+    uint32_t got = 0;
+    *nseg = 0;
+    while (got < max_recs && c->i < c->n) {
+        uint64_t end = c->r[c->i].end_rec;   /* 64-bit: end may be UINT32_MAX */
+        uint64_t take = end - c->next + 1;
+        if (take > max_recs - got)
+            take = max_recs - got;
+        seg[(*nseg)++] = (struct rec_range){(uint32_t)c->next, (uint32_t)(c->next + take - 1)};
+        got += (uint32_t)take;
+        c->next += take;
+        if (c->next > end && ++c->i < c->n)
+            c->next = c->r[c->i].st_rec;
+    }
+    return got;
+}
+
 uint32_t bitmap_size(const struct bitmap *b) {
     return b->m_st <= b->m_fin ? b->m_fin - b->m_st + 1 : 0;
 }
