@@ -1,20 +1,26 @@
 /*
  * receiver.c — BLAST receiver. Owner: Kritan
  *
- * Usage: receiver <port>
+ * Usage: receiver [-m max_M] [-d out_dir] <port>
+ *   -m  largest blast this receiver accepts (default M_MAX); the agreed M
+ *       is min(sender's proposed M, max_M)
+ *   -d  directory to write the received file into (default ".")
  *
  * Roadmap (see PLAN.md):
  *   0.4  recvfrom() one packet and print its decoded fields
- *   1K   FILE_HDR -> create file, agree on M, FILE_HDR_ACK
+ *   1K   FILE_HDR -> create file, agree on M, FILE_HDR_ACK   <- done
  *   2K   DATA -> pwrite records, per-blast bitmap
  *   3K   IS_BLAST_OVER -> REC_MISS ranges
  *   4K   multi-blast, DISCONNECT + linger
  *   5K   circular buffer + writer thread
  *   6K   statistics + CSV
  */
+#include "net.h"
 #include "packet.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,9 +28,29 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-/* Print every decoded field of a packet on one line. */
-static void print_packet(const struct packet *p, int len) {
-    printf("receiver: got %s (%d bytes) seq=%u", pkt_type_name(p->type), len, p->seq);
+/* Step 1K: after the handshake, keep answering duplicate FILE_HDRs; exit
+ * if nothing at all arrives for this long. Step 4K reuses this idle timeout. */
+#define IDLE_TIMEOUT_MS 10000
+
+/* One transfer in progress. Later steps add the bitmap, counters, etc. */
+struct session {
+    struct sockaddr_storage peer;
+    socklen_t               peerlen;
+    struct file_hdr         hdr;       /* FILE_HDR as received */
+    uint32_t                hdr_seq;   /* echoed in FILE_HDR_ACK */
+    uint16_t                agreed_m;
+    int                     out_fd;
+    char                    out_path[PATH_MAX];
+};
+
+static void usage(const char *prog) {
+    fprintf(stderr, "usage: %s [-m max_M] [-d out_dir] <port>\n", prog);
+    exit(1);
+}
+
+/* Print every decoded field of a packet on one line (debug aid from 0.4). */
+static void print_packet(const char *what, const struct packet *p) {
+    printf("receiver: %s %s seq=%u", what, pkt_type_name(p->type), p->seq);
     switch (p->type) {
     case PKT_FILE_HDR:
         printf(" file_size=%llu rec_size=%u proposed_m=%u filename=\"%s\"",
@@ -46,9 +72,6 @@ static void print_packet(const struct packet *p, int len) {
     case PKT_REC_MISS:
         printf(" m_st=%u m_fin=%u nranges=%u", p->u.rec_miss.m_st,
                p->u.rec_miss.m_fin, p->u.rec_miss.nranges);
-        for (int i = 0; i < p->u.rec_miss.nranges; i++)
-            printf(" (%u,%u)", p->u.rec_miss.ranges[i].st_rec,
-                   p->u.rec_miss.ranges[i].end_rec);
         break;
     default:
         break;
@@ -56,28 +79,107 @@ static void print_packet(const struct packet *p, int len) {
     printf("\n");
 }
 
-static void usage(const char *prog) {
-    fprintf(stderr, "usage: %s <port>\n", prog);
-    exit(1);
+/*
+ * The filename comes off the network, so make sure it cannot escape
+ * out_dir: no '/', and not "." or "..".
+ */
+static int filename_safe(const char *name) {
+    return name[0] != '\0' && strchr(name, '/') == NULL &&
+           strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
+}
+
+/* Same transfer as the one we already ACKed (a re-sent FILE_HDR)? */
+static int same_file_hdr(const struct session *s, const struct packet *p,
+                         const struct sockaddr_storage *from) {
+    const struct file_hdr *a = &s->hdr, *b = &p->u.file_hdr;
+    return sockaddr_same(&s->peer, from) && p->seq == s->hdr_seq &&
+           a->file_size == b->file_size && a->rec_size == b->rec_size &&
+           a->proposed_m == b->proposed_m && strcmp(a->filename, b->filename) == 0;
+}
+
+static int send_file_hdr_ack(int fd, const struct session *s) {
+    struct packet ack;
+    memset(&ack, 0, sizeof ack);
+    ack.type = PKT_FILE_HDR_ACK;
+    ack.seq = s->hdr_seq;
+    ack.u.file_hdr_ack.agreed_m = s->agreed_m;
+    return send_pkt(fd, &ack, (const struct sockaddr *)&s->peer, s->peerlen);
+}
+
+/*
+ * Step 1K: start a session from a FILE_HDR. Creates the output file at
+ * its full size and picks the agreed M. Returns 0 on success, 1 if the
+ * FILE_HDR should just be ignored, -1 on a fatal error.
+ */
+static int start_session(struct session *s, const struct packet *p,
+                         const struct sockaddr_storage *from, socklen_t fromlen,
+                         const char *out_dir, uint16_t max_m) {
+    const struct file_hdr *h = &p->u.file_hdr;
+
+    if (!filename_safe(h->filename)) {
+        fprintf(stderr, "receiver: unsafe filename \"%s\"; ignoring FILE_HDR\n",
+                h->filename);
+        return 1;
+    }
+
+    memset(s, 0, sizeof *s);
+    s->peer = *from;
+    s->peerlen = fromlen;
+    s->hdr = *h;
+    s->hdr_seq = p->seq;
+    s->agreed_m = h->proposed_m < max_m ? h->proposed_m : max_m;
+
+    int len = snprintf(s->out_path, sizeof s->out_path, "%s/%s", out_dir, h->filename);
+    if (len < 0 || (size_t)len >= sizeof s->out_path) {
+        fprintf(stderr, "receiver: output path too long\n");
+        return -1;
+    }
+
+    /* Create (or overwrite) the file and size it now, so later steps can
+     * pwrite() records at any offset in any order. */
+    s->out_fd = open(s->out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (s->out_fd < 0) {
+        perror(s->out_path);
+        return -1;
+    }
+    if (ftruncate(s->out_fd, (off_t)h->file_size) < 0) {
+        perror("receiver: ftruncate");
+        close(s->out_fd);
+        return -1;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2)
+    const char *out_dir = ".";
+    int max_m = M_MAX;
+    int opt;
+
+    while ((opt = getopt(argc, argv, "m:d:")) != -1) {
+        switch (opt) {
+        case 'm': max_m = atoi(optarg); break;
+        case 'd': out_dir = optarg; break;
+        default:  usage(argv[0]);
+        }
+    }
+    if (argc - optind != 1)
         usage(argv[0]);
 
-    int port = atoi(argv[1]);
+    int port = atoi(argv[optind]);
     if (port <= 0 || port > 65535) {
         fprintf(stderr, "port must be 1-65535\n");
         return 1;
     }
+    if (max_m < M_MIN || max_m > M_MAX) {
+        fprintf(stderr, "max_M must be in [%d, %d]\n", M_MIN, M_MAX);
+        return 1;
+    }
 
-    /* Step 0.4: bind, receive one packet, decode and print it. */
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
         perror("receiver: socket");
         return 1;
     }
-
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof addr);
     addr.sin_family = AF_INET;
@@ -88,35 +190,93 @@ int main(int argc, char **argv) {
         close(fd);
         return 1;
     }
-    printf("receiver: listening on port %d (max packet %d bytes)\n",
-           port, MAX_PKT_SIZE);
+    printf("receiver: listening on port %d, max M=%d, out_dir=%s\n",
+           port, max_m, out_dir);
     fflush(stdout);
 
     static uint8_t buf[MAX_PKT_SIZE];
-    struct sockaddr_in from;
-    socklen_t fromlen = sizeof from;
-    ssize_t n = recvfrom(fd, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen);
-    if (n < 0) {
-        perror("receiver: recvfrom");
-        close(fd);
-        return 1;
+    struct session s;
+    int have_session = 0;
+    char who[INET6_ADDRSTRLEN + 8];
+
+    for (;;) {
+        /* Before the handshake wait forever; after it, give up when idle. */
+        int r = wait_readable(fd, have_session ? IDLE_TIMEOUT_MS : -1);
+        if (r < 0) {
+            perror("receiver: select");
+            break;
+        }
+        if (r == 0) {
+            printf("receiver: idle for %d s; exiting\n", IDLE_TIMEOUT_MS / 1000);
+            break;
+        }
+
+        struct packet p;
+        struct sockaddr_storage from;
+        socklen_t fromlen;
+        int n = recv_pkt(fd, buf, sizeof buf,
+                         have_session ? s.hdr.rec_size : 0, &p, &from, &fromlen);
+        if (n < 0)
+            break;
+        sockaddr_str(&from, who, sizeof who);
+        if (n == 0) {
+            fprintf(stderr, "receiver: malformed packet from %s; ignoring\n", who);
+            continue;
+        }
+
+        if (!have_session) {
+            if (p.type != PKT_FILE_HDR) {
+                print_packet("ignoring (no FILE_HDR yet)", &p);
+                continue;
+            }
+            print_packet("got", &p);
+            int rc = start_session(&s, &p, &from, fromlen, out_dir, (uint16_t)max_m);
+            if (rc < 0)
+                return 1;
+            if (rc > 0)
+                continue;
+            have_session = 1;
+            printf("receiver: created %s (%llu bytes) for %s\n", s.out_path,
+                   (unsigned long long)s.hdr.file_size, who);
+            printf("receiver: agreed M=%u (proposed %u, max %d)\n",
+                   s.agreed_m, s.hdr.proposed_m, max_m);
+            if (send_file_hdr_ack(fd, &s) < 0)
+                return 1;
+            fflush(stdout);
+            continue;
+        }
+
+        if (!sockaddr_same(&from, &s.peer)) {
+            char peer[INET6_ADDRSTRLEN + 8];
+            printf("receiver: busy with %s; ignoring %s from %s\n",
+                   sockaddr_str(&s.peer, peer, sizeof peer),
+                   pkt_type_name(p.type), who);
+            continue;
+        }
+
+        switch (p.type) {
+        case PKT_FILE_HDR:
+            /* Our ACK was lost (or delayed): answer again, but do not
+             * recreate the file. */
+            if (same_file_hdr(&s, &p, &from)) {
+                printf("receiver: duplicate FILE_HDR; re-sending FILE_HDR_ACK\n");
+                if (send_file_hdr_ack(fd, &s) < 0)
+                    return 1;
+            } else {
+                print_packet("ignoring different", &p);
+            }
+            break;
+        /* TODO(Kritan, 2K): DATA -> pwrite records + bitmap.
+         * TODO(Kritan, 3K/4K): IS_BLAST_OVER, DISCONNECT. */
+        default:
+            print_packet("ignoring (not handled yet)", &p);
+            break;
+        }
+        fflush(stdout);
     }
 
-    char ip[INET_ADDRSTRLEN];
-    inet_ntop(AF_INET, &from.sin_addr, ip, sizeof ip);
-    printf("receiver: %zd bytes from %s:%u\n", n, ip, ntohs(from.sin_port));
-
-    /* DATA needs the agreed record size; there is none yet in 0.4, so a
-     * DATA packet here fails to decode. Step 2K sets it from FILE_HDR. */
-    struct packet p;
-    memset(&p, 0, sizeof p);
-    if (pkt_deserialize(buf, (size_t)n, &p) < 0) {
-        fprintf(stderr, "receiver: malformed %s packet\n", pkt_type_name(buf[0]));
-        close(fd);
-        return 1;
-    }
-    print_packet(&p, (int)n);
-
+    if (have_session)
+        close(s.out_fd);
     close(fd);
     return 0;
 }

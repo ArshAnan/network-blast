@@ -1,0 +1,43 @@
+/*
+ * net.h — small UDP helpers shared by sender and receiver (Phase 1).
+ *
+ * send_pkt() is the single place packets leave the program, so the
+ * garbler (Step 3A-1) only has to hook in here.
+ */
+#ifndef BLAST_NET_H
+#define BLAST_NET_H
+
+#include "packet.h"
+
+#include <sys/socket.h>
+
+/* Milliseconds from a monotonic clock (not wall time). */
+uint64_t now_ms(void);
+
+/*
+ * Wait up to timeout_ms for fd to become readable (timeout_ms < 0 waits
+ * forever). Returns 1 if readable, 0 on timeout, -1 on error.
+ */
+int wait_readable(int fd, int timeout_ms);
+
+/* Serialize p and sendto() it. Returns bytes sent or -1. */
+int send_pkt(int fd, const struct packet *p,
+             const struct sockaddr *to, socklen_t tolen);
+
+/*
+ * recvfrom() one datagram into buf and decode it into *p.
+ * rec_size is the agreed record size, needed to decode DATA (0 if not
+ * agreed yet; DATA then fails to decode).
+ * Returns bytes received if it decoded, 0 if it was malformed (caller
+ * should ignore it), or -1 on a socket error.
+ */
+int recv_pkt(int fd, uint8_t *buf, size_t buflen, uint16_t rec_size,
+             struct packet *p, struct sockaddr_storage *from, socklen_t *fromlen);
+
+/* 1 if a and b are the same IPv4/IPv6 address and port. */
+int sockaddr_same(const struct sockaddr_storage *a, const struct sockaddr_storage *b);
+
+/* Format addr as "ip:port" into out. Returns out. */
+const char *sockaddr_str(const struct sockaddr_storage *addr, char *out, size_t outlen);
+
+#endif /* BLAST_NET_H */
