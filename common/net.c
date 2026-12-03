@@ -11,6 +11,10 @@
 #include <sys/select.h>
 #include <time.h>
 
+/* send_pkt: how often and how long to back off when the send queue is full. */
+#define SEND_RETRY_MAX 1000
+#define SEND_RETRY_NS  200000L   /* 0.2 ms */
+
 uint64_t now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -46,11 +50,34 @@ int send_pkt(int fd, const struct packet *p,
         return -1;
     }
     /* TODO(Arsh, 3A-1): garbler drops the packet here with probability p. */
-    if (sendto(fd, buf, (size_t)n, 0, to, tolen) != n) {
+
+    /* Step 2A: a blast sends packets back to back. Linux blocks when the
+     * socket's send queue is full, but macOS/BSD return ENOBUFS instead;
+     * back off briefly and try again rather than failing the transfer. */
+    for (int tries = 0;; tries++) {
+        ssize_t r = sendto(fd, buf, (size_t)n, 0, to, tolen);
+        if (r == n)
+            return n;
+        if (r < 0 && (errno == ENOBUFS || errno == EAGAIN || errno == EINTR) &&
+            tries < SEND_RETRY_MAX) {
+            if (errno != EINTR)
+                nanosleep(&(struct timespec){0, SEND_RETRY_NS}, NULL);
+            continue;
+        }
         perror("sendto");
         return -1;
     }
-    return n;
+}
+
+int set_sockbuf(int fd, int which, int want) {
+    for (int size = want; size >= 64 * 1024; size /= 2)
+        if (setsockopt(fd, SOL_SOCKET, which, &size, sizeof size) == 0)
+            break;
+    int got = 0;
+    socklen_t len = sizeof got;
+    if (getsockopt(fd, SOL_SOCKET, which, &got, &len) < 0)
+        return -1;
+    return got;
 }
 
 int recv_pkt(int fd, uint8_t *buf, size_t buflen, uint16_t rec_size,

@@ -6,15 +6,18 @@
  * Roadmap (see PLAN.md):
  *   0.4  send one "hello" packet to the receiver
  *   1A   FILE_HDR + retransmit with select() until FILE_HDR_ACK   <- done
- *   2A   one blast of DATA + IS_BLAST_OVER
+ *   2A   one blast of DATA + IS_BLAST_OVER                         <- done
  *   3A   garbler, REC_MISS handling, retransmission
  *   4A   multi-blast loop + DISCONNECT
  *   5A   circular buffer + disk-reader thread
  *   6A   statistics
  */
+#include "blast.h"
 #include "net.h"
 #include "packet.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +30,30 @@
  * and when to give up on the receiver altogether. */
 #define HANDSHAKE_RETRY_MS   500
 #define HANDSHAKE_GIVEUP_MS  60000
+
+/* Step 2A: how long to wait for REC_MISS before re-sending IS_BLAST_OVER,
+ * and when to give up. (3A-2 builds the full retransmission loop on this.) */
+#define BLAST_OVER_RETRY_MS   500
+#define BLAST_OVER_GIVEUP_MS  30000
+
+/* Socket send buffer. macOS caps a UDP datagram at the send buffer size
+ * (9 KB by default), smaller than a full DATA packet, so raise it. */
+#define SEND_BUF_BYTES        (1 << 20)
+
+/* Everything about the transfer once the handshake is done. */
+struct xfer {
+    int                     fd;          /* UDP socket */
+    struct sockaddr_storage dst;
+    socklen_t               dstlen;
+    int                     file_fd;
+    uint64_t                file_size;
+    uint16_t                rec_size;
+    uint16_t                m;           /* agreed M */
+    uint32_t                nrecs;       /* records in the file */
+    uint32_t                seq;         /* next packet seq */
+    uint8_t                *blast_buf;   /* one blast of records: m * rec_size */
+    uint64_t                data_pkts;   /* DATA packets sent */
+};
 
 static void usage(const char *prog) {
     fprintf(stderr, "usage: %s <file> <host> <port> <rec_size> <M>\n", prog);
@@ -127,6 +154,115 @@ static int handshake(int fd, const struct sockaddr_storage *dst, socklen_t dstle
     return -1;
 }
 
+/*
+ * Step 2A: read records [m_st, m_fin] into x->blast_buf. A partial last
+ * record is padded with zeros so every record on the wire is rec_size bytes.
+ */
+static int read_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin) {
+    size_t want = (size_t)(m_fin - m_st + 1) * x->rec_size;
+    uint64_t off = (uint64_t)m_st * x->rec_size;
+    size_t avail = x->file_size - off < want ? (size_t)(x->file_size - off) : want;
+
+    size_t got = 0;
+    while (got < avail) {
+        ssize_t r = pread(x->file_fd, x->blast_buf + got, avail - got, (off_t)(off + got));
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0) {
+            if (r < 0)
+                perror("sender: pread");
+            else
+                fprintf(stderr, "sender: file shrank while sending\n");
+            return -1;
+        }
+        got += (size_t)r;
+    }
+    memset(x->blast_buf + avail, 0, want - avail);
+    return 0;
+}
+
+/*
+ * Step 2A: send records [m_st, m_fin] (already in blast_buf) as DATA
+ * packets of up to MAX_RECS_PER_PKT records each, one segment per packet.
+ */
+static int send_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin) {
+    struct packet p;
+    memset(&p, 0, sizeof p);
+    p.type = PKT_DATA;
+    p.u.data.rec_size = x->rec_size;
+    p.u.data.nseg = 1;
+
+    /* 64-bit loop variable: st + MAX_RECS_PER_PKT must not wrap. */
+    for (uint64_t st = m_st; st <= m_fin; st += MAX_RECS_PER_PKT) {
+        uint64_t end = st + MAX_RECS_PER_PKT - 1;
+        if (end > m_fin)
+            end = m_fin;
+        p.seq = x->seq++;
+        p.u.data.seg[0] = (struct rec_range){(uint32_t)st, (uint32_t)end};
+        p.u.data.records = x->blast_buf + (size_t)(st - m_st) * x->rec_size;
+        if (send_pkt(x->fd, &p, (const struct sockaddr *)&x->dst, x->dstlen) < 0)
+            return -1;
+        x->data_pkts++;
+    }
+    return 0;
+}
+
+/*
+ * Step 2A: send IS_BLAST_OVER(m_st, m_fin) and wait for the matching
+ * REC_MISS, re-sending IS_BLAST_OVER every BLAST_OVER_RETRY_MS. A REC_MISS
+ * for a different blast is ignored (see struct rec_miss in packet.h).
+ * Copies the answer into *miss. Returns 0, or -1 on error / give-up.
+ */
+static int end_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin,
+                     struct rec_miss *miss) {
+    static uint8_t buf[MAX_PKT_SIZE];
+    static struct packet in;   /* big (REC_MISS ranges): keep off the stack */
+    struct packet over;
+    memset(&over, 0, sizeof over);
+    over.type = PKT_IS_BLAST_OVER;
+    over.u.blast_over = (struct blast_over){m_st, m_fin};
+
+    uint64_t start = now_ms();
+    int tries = 0;
+    while (now_ms() - start < BLAST_OVER_GIVEUP_MS) {
+        over.seq = x->seq++;
+        if (send_pkt(x->fd, &over, (const struct sockaddr *)&x->dst, x->dstlen) < 0)
+            return -1;
+        if (++tries > 1)
+            printf("sender: no REC_MISS yet, re-sent IS_BLAST_OVER(%u, %u) (try %d)\n",
+                   m_st, m_fin, tries);
+
+        uint64_t deadline = now_ms() + BLAST_OVER_RETRY_MS;
+        for (;;) {
+            uint64_t now = now_ms();
+            if (now >= deadline)
+                break;
+            int r = wait_readable(x->fd, (int)(deadline - now));
+            if (r < 0) {
+                perror("sender: select");
+                return -1;
+            }
+            if (r == 0)
+                break;
+
+            struct sockaddr_storage from;
+            socklen_t fromlen;
+            int n = recv_pkt(x->fd, buf, sizeof buf, x->rec_size, &in, &from, &fromlen);
+            if (n < 0)
+                return -1;
+            if (n == 0 || !sockaddr_same(&from, &x->dst) || in.type != PKT_REC_MISS)
+                continue;   /* malformed, stranger, or e.g. a late FILE_HDR_ACK */
+            if (in.u.rec_miss.m_st != m_st || in.u.rec_miss.m_fin != m_fin)
+                continue;   /* answer to some other blast */
+            *miss = in.u.rec_miss;
+            return 0;
+        }
+    }
+    fprintf(stderr, "sender: no REC_MISS for blast (%u, %u) after %d s; giving up\n",
+            m_st, m_fin, BLAST_OVER_GIVEUP_MS / 1000);
+    return -1;
+}
+
 int main(int argc, char **argv) {
     if (argc != 6)
         usage(argv[0]);
@@ -181,6 +317,15 @@ int main(int argc, char **argv) {
     int fd = udp_socket_for(host, port, &dst, &dstlen);
     if (fd < 0)
         return 1;
+    if (set_sockbuf(fd, SO_SNDBUF, SEND_BUF_BYTES) < MAX_PKT_SIZE)
+        fprintf(stderr, "sender: warning: send buffer smaller than a packet\n");
+
+    int file_fd = open(path, O_RDONLY);
+    if (file_fd < 0) {
+        perror(path);
+        close(fd);
+        return 1;
+    }
 
     struct packet hdr;
     memset(&hdr, 0, sizeof hdr);
@@ -193,12 +338,64 @@ int main(int argc, char **argv) {
 
     int agreed_m = handshake(fd, &dst, dstlen, &hdr);
     if (agreed_m < 0) {
+        close(file_fd);
         close(fd);
         return 1;
     }
     printf("sender: agreed M=%d\n", agreed_m);
 
-    /* TODO(Arsh, 2A): send one blast of DATA, then IS_BLAST_OVER. */
+    struct xfer x = {
+        .fd = fd, .dst = dst, .dstlen = dstlen, .file_fd = file_fd,
+        .file_size = (uint64_t)st.st_size, .rec_size = (uint16_t)rec_size,
+        .m = (uint16_t)agreed_m, .nrecs = (uint32_t)nrecs, .seq = hdr.seq + 1,
+    };
+    int rc = 0;
+
+    if (x.nrecs == 0) {
+        printf("sender: empty file; nothing to send\n");
+        goto out;
+    }
+
+    x.blast_buf = malloc((size_t)x.m * x.rec_size);
+    if (!x.blast_buf) {
+        perror("sender: malloc");
+        rc = 1;
+        goto out;
+    }
+
+    /* Step 2A: one blast, starting at record 0.
+     * TODO(Arsh, 4A): loop m_st = 0, M, 2M, ... until the whole file is sent. */
+    uint32_t m_st = 0;
+    uint32_t m_fin = blast_end(m_st, x.m, x.nrecs);
+    if (m_fin + 1 < x.nrecs)
+        printf("sender: file has %u records but one blast is %u; sending only "
+               "the first blast (Step 4A sends the rest)\n", x.nrecs, x.m);
+
+    static struct rec_miss miss;
+    uint64_t t0 = now_ms();
+    if (read_blast(&x, m_st, m_fin) < 0 || send_blast(&x, m_st, m_fin) < 0 ||
+        end_blast(&x, m_st, m_fin, &miss) < 0) {
+        rc = 1;
+        goto out;
+    }
+    printf("sender: blast (%u, %u): %u records in %llu DATA packets, %llu ms\n",
+           m_st, m_fin, m_fin - m_st + 1, (unsigned long long)x.data_pkts,
+           (unsigned long long)(now_ms() - t0));
+
+    if (miss.nranges == 0) {
+        printf("sender: REC_MISS empty: blast complete\n");
+    } else {
+        /* TODO(Arsh, 3A-2): resend the missing ranges and ask again. */
+        printf("sender: REC_MISS lists %u missing range(s):", miss.nranges);
+        for (uint16_t i = 0; i < miss.nranges; i++)
+            printf(" (%u,%u)", miss.ranges[i].st_rec, miss.ranges[i].end_rec);
+        printf("\nsender: retransmission is not implemented yet (Step 3A-2)\n");
+        rc = 1;
+    }
+
+out:
+    free(x.blast_buf);
+    close(file_fd);
     close(fd);
-    return 0;
+    return rc;
 }

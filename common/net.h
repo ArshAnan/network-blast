@@ -20,7 +20,8 @@ uint64_t now_ms(void);
  */
 int wait_readable(int fd, int timeout_ms);
 
-/* Serialize p and sendto() it. Returns bytes sent or -1. */
+/* Serialize p and sendto() it. Returns bytes sent or -1.
+ * Retries briefly if the OS says its send queue is full (ENOBUFS). */
 int send_pkt(int fd, const struct packet *p,
              const struct sockaddr *to, socklen_t tolen);
 
@@ -33,6 +34,14 @@ int send_pkt(int fd, const struct packet *p,
  */
 int recv_pkt(int fd, uint8_t *buf, size_t buflen, uint16_t rec_size,
              struct packet *p, struct sockaddr_storage *from, socklen_t *fromlen);
+
+/*
+ * Ask for a socket buffer of `want` bytes (which = SO_RCVBUF or SO_SNDBUF),
+ * halving the request until the OS accepts it. Returns the size the OS
+ * reports afterwards, or -1. A blast arrives in a burst, so the receiver
+ * needs a big SO_RCVBUF or the kernel drops packets before we read them.
+ */
+int set_sockbuf(int fd, int which, int want);
 
 /* 1 if a and b are the same IPv4/IPv6 address and port. */
 int sockaddr_same(const struct sockaddr_storage *a, const struct sockaddr_storage *b);

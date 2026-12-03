@@ -55,9 +55,9 @@ At the end of each phase, meet and test the sender and receiver together. Tag th
 
 ## Phase 2: One blast, no loss (Wed Nov 26 – Thu Nov 27)
 
-- [ ] **2A (Arsh)**: The sender reads the file into records and packs up to 16 records into each `DATA` packet (one segment). It sends one blast of up to M records, then sends `IS_BLAST_OVER(M_st, M_fin)`.
+- [x] **2A (Arsh)**: The sender reads the file into records and packs up to 16 records into each `DATA` packet (one segment). It sends one blast of up to M records, then sends `IS_BLAST_OVER(M_st, M_fin)`.
   *Done when:* the receiver gets all the packets.
-- [ ] **2K (Kritan)**: The receiver parses `DATA`, `pwrite`s each record at `rec_no × rec_size` and sets that record's bit in the per-blast bitmap. For now, it answers `IS_BLAST_OVER` with an empty `REC_MISS`.
+- [x] **2K (Kritan)**: The receiver parses `DATA`, `pwrite`s each record at `rec_no × rec_size` and sets that record's bit in the per-blast bitmap. For now, it answers `IS_BLAST_OVER` with an empty `REC_MISS`.
   *Done when:* for a file smaller than M records, `md5sum` of the input and output match.
 
 ## Phase 3: Loss + retransmission (Fri Nov 28 – Sat Nov 29)

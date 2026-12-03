@@ -12,21 +12,27 @@ common/
   packet.c          byte-order helpers + common header + dispatch
   pkt_setup_data.c  FILE_HDR, FILE_HDR_ACK, DATA       (Step 0.3a, Arsh)
   pkt_control.c     IS_BLAST_OVER, REC_MISS, DISCONNECT (Step 0.3b, Kritan)
+  net.h / net.c     UDP send/receive helpers, timeouts, socket buffers
+  blast.h / blast.c record + blast arithmetic, per-blast bitmap (Phase 2)
 sender/sender.c     sender program   (Arsh)
 receiver/receiver.c receiver program (Kritan)
 tests/test_packet.c round-trip tests for every packet type
+tests/test_blast.c  unit tests for blast.c
+tests/e2e_single_blast.sh  sender -> receiver over loopback, compares md5
 ```
 
 ## Build and run
 
 ```bash
 make            # builds bin/sender and bin/receiver
-make test       # runs the packet round-trip tests
+make test       # unit tests + end-to-end test
+make unit       # unit tests only
+make e2e        # end-to-end transfers over 127.0.0.1 only
 make clean
 ```
 
 ```bash
-./bin/receiver <port>
+./bin/receiver [-m max_M] [-d out_dir] <port>
 ./bin/sender <file> <host> <port> <rec_size> <M>
 ```
 
