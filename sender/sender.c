@@ -1,19 +1,23 @@
 /*
  * sender.c — BLAST sender. Owner: Arsh
  *
- * Usage: sender [-g gap_us] <file> <host> <port> <rec_size> <M>
+ * Usage: sender [-g gap_us] [-p loss] [-s seed] <file> <host> <port> <rec_size> <M>
  *   -g  microseconds between DATA packets (default DEFAULT_GAP_US, 0 = no pacing)
+ *   -p  garbler: drop each outgoing packet with this probability (default 0)
+ *   -s  garbler seed (default: different every run, and printed)
  *
  * Roadmap (see PLAN.md):
  *   0.4  send one "hello" packet to the receiver
  *   1A   FILE_HDR + retransmit with select() until FILE_HDR_ACK   <- done
  *   2A   one blast of DATA + IS_BLAST_OVER                         <- done
- *   3A   garbler, REC_MISS handling, retransmission
+ *   3A-1 garbler (-p, -s)                                          <- done
+ *   3A-2 REC_MISS handling, retransmission
  *   4A   multi-blast loop + DISCONNECT
  *   5A   circular buffer + disk-reader thread
  *   6A   statistics
  */
 #include "blast.h"
+#include "garbler.h"
 #include "net.h"
 #include "packet.h"
 
@@ -67,7 +71,8 @@ struct xfer {
 };
 
 static void usage(const char *prog) {
-    fprintf(stderr, "usage: %s [-g gap_us] <file> <host> <port> <rec_size> <M>\n", prog);
+    fprintf(stderr, "usage: %s [-g gap_us] [-p loss] [-s seed] "
+            "<file> <host> <port> <rec_size> <M>\n", prog);
     exit(1);
 }
 
@@ -289,10 +294,24 @@ static int end_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin,
 
 int main(int argc, char **argv) {
     long gap_us = DEFAULT_GAP_US;
+    double loss = 0.0;
+    uint64_t seed = garbler_default_seed();
     int opt;
-    while ((opt = getopt(argc, argv, "g:")) != -1) {
+    while ((opt = getopt(argc, argv, "g:p:s:")) != -1) {
         switch (opt) {
         case 'g': gap_us = strtol(optarg, NULL, 10); break;
+        case 'p':
+            if (garbler_parse_prob(optarg, &loss) < 0) {
+                fprintf(stderr, "-p must be a probability in [0, 1)\n");
+                return 1;
+            }
+            break;
+        case 's':
+            if (garbler_parse_seed(optarg, &seed) < 0) {
+                fprintf(stderr, "-s must be an unsigned integer\n");
+                return 1;
+            }
+            break;
         default:  usage(argv[0]);
         }
     }
@@ -347,6 +366,8 @@ int main(int argc, char **argv) {
            "rec_size=%d proposed M=%d gap=%ld us\n",
            path, (long long)st.st_size, (unsigned long long)nrecs,
            host, port, rec_size, m, gap_us);
+    garbler_init(loss, seed, GARBLER_SALT_SENDER);
+    printf("sender: garbler p=%.3f seed=%llu\n", loss, (unsigned long long)seed);
 
     struct sockaddr_storage dst;
     socklen_t dstlen;
@@ -374,6 +395,7 @@ int main(int argc, char **argv) {
 
     int agreed_m = handshake(fd, &dst, dstlen, &hdr);
     if (agreed_m < 0) {
+        garbler_print("sender");
         close(file_fd);
         close(fd);
         return 1;
@@ -431,6 +453,7 @@ int main(int argc, char **argv) {
     }
 
 out:
+    garbler_print("sender");
     free(x.blast_buf);
     close(file_fd);
     close(fd);

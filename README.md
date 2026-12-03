@@ -14,10 +14,12 @@ common/
   pkt_control.c     IS_BLAST_OVER, REC_MISS, DISCONNECT (Step 0.3b, Kritan)
   net.h / net.c     UDP send/receive helpers, timeouts, socket buffers
   blast.h / blast.c record + blast arithmetic, per-blast bitmap (Phase 2)
+  garbler.h / .c    packet-loss injection, seeded RNG (Step 3A-1)
 sender/sender.c     sender program   (Arsh)
 receiver/receiver.c receiver program (Kritan)
 tests/test_packet.c round-trip tests for every packet type
 tests/test_blast.c  unit tests for blast.c
+tests/test_garbler.c unit tests for the garbler
 tests/e2e_single_blast.sh  sender -> receiver over loopback, compares md5
 ```
 
@@ -32,8 +34,8 @@ make clean
 ```
 
 ```bash
-./bin/receiver [-m max_M] [-d out_dir] <port>
-./bin/sender [-g gap_us] <file> <host> <port> <rec_size> <M>
+./bin/receiver [-m max_M] [-d out_dir] [-p loss] [-s seed] <port>
+./bin/sender [-g gap_us] [-p loss] [-s seed] <file> <host> <port> <rec_size> <M>
 ```
 
 `-g` sets the gap between DATA packets in microseconds (default 50, `0` = no pacing).
@@ -42,4 +44,8 @@ the receive buffer at about 416 KB (`net.core.rmem_max`), so the kernel silently
 of a large blast even with no garbler loss. 50 us held up in testing with the CPU fully
 loaded; lower values are faster but start dropping under load.
 
-Both programs will later take `-p <loss prob>` and `-s <seed>` for the garbler (Step 3A-1).
+`-p` and `-s` drive the garbler (Step 3A-1): each program drops every outgoing packet
+(data and control) with probability `p` (default 0), using its own seeded generator. The
+same seed drops the same packets on any machine. Without `-s` the seed changes every run
+and is printed at startup, so a run can be repeated. Both programs print how many packets
+the garbler dropped when they exit.

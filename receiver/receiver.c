@@ -1,10 +1,12 @@
 /*
  * receiver.c — BLAST receiver. Owner: Kritan
  *
- * Usage: receiver [-m max_M] [-d out_dir] <port>
+ * Usage: receiver [-m max_M] [-d out_dir] [-p loss] [-s seed] <port>
  *   -m  largest blast this receiver accepts (default M_MAX); the agreed M
  *       is min(sender's proposed M, max_M)
  *   -d  directory to write the received file into (default ".")
+ *   -p  garbler: drop each outgoing packet with this probability (default 0)
+ *   -s  garbler seed (default: different every run, and printed)
  *
  * Roadmap (see PLAN.md):
  *   0.4  recvfrom() one packet and print its decoded fields
@@ -16,6 +18,7 @@
  *   6K   statistics + CSV
  */
 #include "blast.h"
+#include "garbler.h"
 #include "net.h"
 #include "packet.h"
 
@@ -58,7 +61,7 @@ struct session {
 };
 
 static void usage(const char *prog) {
-    fprintf(stderr, "usage: %s [-m max_M] [-d out_dir] <port>\n", prog);
+    fprintf(stderr, "usage: %s [-m max_M] [-d out_dir] [-p loss] [-s seed] <port>\n", prog);
     exit(1);
 }
 
@@ -275,15 +278,30 @@ static int handle_blast_over(int fd, struct session *s, const struct packet *p) 
 int main(int argc, char **argv) {
     const char *out_dir = ".";
     int max_m = M_MAX;
+    double loss = 0.0;
+    uint64_t seed = garbler_default_seed();
     int opt;
 
-    while ((opt = getopt(argc, argv, "m:d:")) != -1) {
+    while ((opt = getopt(argc, argv, "m:d:p:s:")) != -1) {
         switch (opt) {
         case 'm': max_m = atoi(optarg); break;
         case 'd': out_dir = optarg; break;
+        case 'p':
+            if (garbler_parse_prob(optarg, &loss) < 0) {
+                fprintf(stderr, "-p must be a probability in [0, 1)\n");
+                return 1;
+            }
+            break;
+        case 's':
+            if (garbler_parse_seed(optarg, &seed) < 0) {
+                fprintf(stderr, "-s must be an unsigned integer\n");
+                return 1;
+            }
+            break;
         default:  usage(argv[0]);
         }
     }
+    garbler_init(loss, seed, GARBLER_SALT_RECEIVER);
     if (argc - optind != 1)
         usage(argv[0]);
 
@@ -316,6 +334,7 @@ int main(int argc, char **argv) {
     set_sockbuf(fd, SO_SNDBUF, SEND_BUF_BYTES);
     printf("receiver: listening on port %d, max M=%d, out_dir=%s, rcvbuf=%d\n",
            port, max_m, out_dir, rcvbuf);
+    printf("receiver: garbler p=%.3f seed=%llu\n", loss, (unsigned long long)seed);
     if (rcvbuf < RECV_BUF_BYTES)
         fprintf(stderr, "receiver: warning: asked for a %d-byte receive buffer, got %d; "
                 "an unpaced blast will overflow it (Linux: raise net.core.rmem_max)\n",
@@ -416,6 +435,7 @@ int main(int argc, char **argv) {
                (unsigned long long)s.recs_bad);
         end_session(&s);
     }
+    garbler_print("receiver");
     close(fd);
     return 0;
 }

@@ -2,6 +2,7 @@
  * net.c — UDP helpers shared by sender and receiver (Phase 1).
  */
 #include "net.h"
+#include "garbler.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -10,10 +11,6 @@
 #include <string.h>
 #include <sys/select.h>
 #include <time.h>
-
-/* send_pkt: how often and how long to back off when the send queue is full. */
-#define SEND_RETRY_MAX 1000
-#define SEND_RETRY_NS  200000L   /* 0.2 ms */
 
 uint64_t now_ms(void) {
     struct timespec ts;
@@ -55,24 +52,10 @@ int send_pkt(int fd, const struct packet *p,
         fprintf(stderr, "send_pkt: cannot serialize %s\n", pkt_type_name(p->type));
         return -1;
     }
-    /* TODO(Arsh, 3A-1): garbler drops the packet here with probability p. */
-
-    /* Step 2A: a blast sends packets back to back. Linux blocks when the
-     * socket's send queue is full, but macOS/BSD return ENOBUFS instead;
-     * back off briefly and try again rather than failing the transfer. */
-    for (int tries = 0;; tries++) {
-        ssize_t r = sendto(fd, buf, (size_t)n, 0, to, tolen);
-        if (r == n)
-            return n;
-        if (r < 0 && (errno == ENOBUFS || errno == EAGAIN || errno == EINTR) &&
-            tries < SEND_RETRY_MAX) {
-            if (errno != EINTR)
-                nanosleep(&(struct timespec){0, SEND_RETRY_NS}, NULL);
-            continue;
-        }
-        perror("sendto");
+    /* Step 3A-1: the garbler may drop it (with probability p) instead. */
+    if (garbled_sendto(fd, buf, (size_t)n, to, tolen) < 0)
         return -1;
-    }
+    return n;
 }
 
 int set_sockbuf(int fd, int which, int want) {
