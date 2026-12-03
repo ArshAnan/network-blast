@@ -316,6 +316,10 @@ int main(int argc, char **argv) {
     set_sockbuf(fd, SO_SNDBUF, SEND_BUF_BYTES);
     printf("receiver: listening on port %d, max M=%d, out_dir=%s, rcvbuf=%d\n",
            port, max_m, out_dir, rcvbuf);
+    if (rcvbuf < RECV_BUF_BYTES)
+        fprintf(stderr, "receiver: warning: asked for a %d-byte receive buffer, got %d; "
+                "an unpaced blast will overflow it (Linux: raise net.core.rmem_max)\n",
+                RECV_BUF_BYTES, rcvbuf);
     fflush(stdout);
 
     static uint8_t buf[MAX_PKT_SIZE];

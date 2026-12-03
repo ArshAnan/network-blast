@@ -1,7 +1,8 @@
 /*
  * sender.c — BLAST sender. Owner: Arsh
  *
- * Usage: sender <file> <host> <port> <rec_size> <M>
+ * Usage: sender [-g gap_us] <file> <host> <port> <rec_size> <M>
+ *   -g  microseconds between DATA packets (default DEFAULT_GAP_US, 0 = no pacing)
  *
  * Roadmap (see PLAN.md):
  *   0.4  send one "hello" packet to the receiver
@@ -24,6 +25,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Step 1A: how long to wait for FILE_HDR_ACK before re-sending FILE_HDR,
@@ -40,6 +42,14 @@
  * (9 KB by default), smaller than a full DATA packet, so raise it. */
 #define SEND_BUF_BYTES        (1 << 20)
 
+/* Step 2A fix: pace DATA packets. A blast sent with no gaps arrives faster
+ * than the receiver can drain its socket; on Linux the receive buffer is
+ * capped at ~416 KB (net.core.rmem_max) and the kernel silently drops the
+ * overflow, so even "0% loss" loses most of a large blast. Packets are sent
+ * on a fixed schedule (one every gap_us), sleeping only when ahead of it, so
+ * sleep overshoot does not lower the rate. Override with -g. */
+#define DEFAULT_GAP_US        50
+
 /* Everything about the transfer once the handshake is done. */
 struct xfer {
     int                     fd;          /* UDP socket */
@@ -53,10 +63,11 @@ struct xfer {
     uint32_t                seq;         /* next packet seq */
     uint8_t                *blast_buf;   /* one blast of records: m * rec_size */
     uint64_t                data_pkts;   /* DATA packets sent */
+    unsigned                gap_us;      /* pacing between DATA packets */
 };
 
 static void usage(const char *prog) {
-    fprintf(stderr, "usage: %s <file> <host> <port> <rec_size> <M>\n", prog);
+    fprintf(stderr, "usage: %s [-g gap_us] <file> <host> <port> <rec_size> <M>\n", prog);
     exit(1);
 }
 
@@ -181,9 +192,17 @@ static int read_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin) {
     return 0;
 }
 
+/* Sleep until the monotonic clock reaches t_us (returns at once if past). */
+static void sleep_until_us(uint64_t t_us) {
+    struct timespec ts = { (time_t)(t_us / 1000000), (long)(t_us % 1000000) * 1000 };
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR)
+        ;
+}
+
 /*
  * Step 2A: send records [m_st, m_fin] (already in blast_buf) as DATA
- * packets of up to MAX_RECS_PER_PKT records each, one segment per packet.
+ * packets of up to MAX_RECS_PER_PKT records each, one segment per packet,
+ * one packet every x->gap_us microseconds.
  */
 static int send_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin) {
     struct packet p;
@@ -192,8 +211,13 @@ static int send_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin) {
     p.u.data.rec_size = x->rec_size;
     p.u.data.nseg = 1;
 
+    uint64_t next = now_us();
     /* 64-bit loop variable: st + MAX_RECS_PER_PKT must not wrap. */
     for (uint64_t st = m_st; st <= m_fin; st += MAX_RECS_PER_PKT) {
+        if (x->gap_us) {
+            sleep_until_us(next);
+            next += x->gap_us;
+        }
         uint64_t end = st + MAX_RECS_PER_PKT - 1;
         if (end > m_fin)
             end = m_fin;
@@ -264,14 +288,26 @@ static int end_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin,
 }
 
 int main(int argc, char **argv) {
-    if (argc != 6)
+    long gap_us = DEFAULT_GAP_US;
+    int opt;
+    while ((opt = getopt(argc, argv, "g:")) != -1) {
+        switch (opt) {
+        case 'g': gap_us = strtol(optarg, NULL, 10); break;
+        default:  usage(argv[0]);
+        }
+    }
+    if (argc - optind != 5)
         usage(argv[0]);
+    if (gap_us < 0 || gap_us > 1000000) {
+        fprintf(stderr, "gap_us must be in [0, 1000000]\n");
+        return 1;
+    }
 
-    const char *path = argv[1];
-    const char *host = argv[2];
-    const char *port = argv[3];
-    int rec_size = atoi(argv[4]);
-    int m = atoi(argv[5]);
+    const char *path = argv[optind];
+    const char *host = argv[optind + 1];
+    const char *port = argv[optind + 2];
+    int rec_size = atoi(argv[optind + 3]);
+    int m = atoi(argv[optind + 4]);
 
     if (rec_size != REC_SIZE_SMALL && rec_size != REC_SIZE_MEDIUM &&
         rec_size != REC_SIZE_LARGE) {
@@ -308,9 +344,9 @@ int main(int argc, char **argv) {
     }
 
     printf("sender: file=%s (%lld bytes, %llu records) host=%s port=%s "
-           "rec_size=%d proposed M=%d\n",
+           "rec_size=%d proposed M=%d gap=%ld us\n",
            path, (long long)st.st_size, (unsigned long long)nrecs,
-           host, port, rec_size, m);
+           host, port, rec_size, m, gap_us);
 
     struct sockaddr_storage dst;
     socklen_t dstlen;
@@ -348,6 +384,7 @@ int main(int argc, char **argv) {
         .fd = fd, .dst = dst, .dstlen = dstlen, .file_fd = file_fd,
         .file_size = (uint64_t)st.st_size, .rec_size = (uint16_t)rec_size,
         .m = (uint16_t)agreed_m, .nrecs = (uint32_t)nrecs, .seq = hdr.seq + 1,
+        .gap_us = (unsigned)gap_us,
     };
     int rc = 0;
 

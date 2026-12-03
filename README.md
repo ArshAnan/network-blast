@@ -33,7 +33,13 @@ make clean
 
 ```bash
 ./bin/receiver [-m max_M] [-d out_dir] <port>
-./bin/sender <file> <host> <port> <rec_size> <M>
+./bin/sender [-g gap_us] <file> <host> <port> <rec_size> <M>
 ```
+
+`-g` sets the gap between DATA packets in microseconds (default 50, `0` = no pacing).
+Without pacing, a blast arrives faster than the receiver can drain its socket. Linux caps
+the receive buffer at about 416 KB (`net.core.rmem_max`), so the kernel silently drops most
+of a large blast even with no garbler loss. 50 us held up in testing with the CPU fully
+loaded; lower values are faster but start dropping under load.
 
 Both programs will later take `-p <loss prob>` and `-s <seed>` for the garbler (Step 3A-1).

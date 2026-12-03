@@ -11,8 +11,9 @@
 
 #include <sys/socket.h>
 
-/* Milliseconds from a monotonic clock (not wall time). */
+/* Milliseconds / microseconds from a monotonic clock (not wall time). */
 uint64_t now_ms(void);
+uint64_t now_us(void);
 
 /*
  * Wait up to timeout_ms for fd to become readable (timeout_ms < 0 waits
