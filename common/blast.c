@@ -1,0 +1,87 @@
+/*
+ * blast.c — record/blast arithmetic and the per-blast bitmap (Phase 2).
+ */
+#include "blast.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+uint32_t file_nrecs(uint64_t file_size, uint16_t rec_size) {
+    if (rec_size == 0)
+        return 0;
+    return (uint32_t)((file_size + rec_size - 1) / rec_size);
+}
+
+uint32_t rec_len_in_file(uint32_t rec, uint16_t rec_size, uint64_t file_size) {
+    uint64_t off = (uint64_t)rec * rec_size;
+    if (off >= file_size)
+        return 0;
+    uint64_t left = file_size - off;
+    return left < rec_size ? (uint32_t)left : rec_size;
+}
+
+uint32_t blast_start(uint32_t rec, uint16_t m) {
+    return rec - rec % m;
+}
+
+uint32_t blast_end(uint32_t m_st, uint16_t m, uint32_t nrecs) {
+    uint64_t end = (uint64_t)m_st + m;   /* one past, may exceed uint32 */
+    if (end > nrecs)
+        end = nrecs;
+    return (uint32_t)(end - 1);
+}
+
+/* ---- bitmap ---- */
+
+int bitmap_init(struct bitmap *b, uint32_t cap) {
+    memset(b, 0, sizeof *b);
+    b->bits = calloc((cap + 7) / 8, 1);
+    if (!b->bits)
+        return -1;
+    b->cap = cap;
+    b->m_fin = 0;
+    b->m_st = 1;   /* empty: m_st > m_fin until the first reset */
+    return 0;
+}
+
+void bitmap_free(struct bitmap *b) {
+    free(b->bits);
+    b->bits = NULL;
+}
+
+int bitmap_reset(struct bitmap *b, uint32_t m_st, uint32_t m_fin) {
+    if (m_st > m_fin || m_fin - m_st >= b->cap)
+        return -1;
+    memset(b->bits, 0, (b->cap + 7) / 8);
+    b->m_st = m_st;
+    b->m_fin = m_fin;
+    b->count = 0;
+    return 0;
+}
+
+int bitmap_in_blast(const struct bitmap *b, uint32_t rec) {
+    return b->m_st <= b->m_fin && rec >= b->m_st && rec <= b->m_fin;
+}
+
+int bitmap_set(struct bitmap *b, uint32_t rec) {
+    if (!bitmap_in_blast(b, rec))
+        return -1;
+    uint32_t i = rec - b->m_st;
+    uint8_t mask = (uint8_t)(1u << (i % 8));
+    if (b->bits[i / 8] & mask)
+        return 0;
+    b->bits[i / 8] |= mask;
+    b->count++;
+    return 1;
+}
+
+int bitmap_test(const struct bitmap *b, uint32_t rec) {
+    if (!bitmap_in_blast(b, rec))
+        return 0;
+    uint32_t i = rec - b->m_st;
+    return (b->bits[i / 8] >> (i % 8)) & 1;
+}
+
+uint32_t bitmap_size(const struct bitmap *b) {
+    return b->m_st <= b->m_fin ? b->m_fin - b->m_st + 1 : 0;
+}

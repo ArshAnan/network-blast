@@ -3,11 +3,11 @@ CFLAGS  ?= -std=c11 -Wall -Wextra -O2 -g
 CFLAGS  += -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -Icommon
 LDFLAGS += -pthread
 
-COMMON_SRC = common/packet.c common/pkt_setup_data.c common/pkt_control.c common/net.c
+COMMON_SRC = common/packet.c common/pkt_setup_data.c common/pkt_control.c common/net.c common/blast.c
 COMMON_OBJ = $(COMMON_SRC:.c=.o)
-COMMON_HDR = common/packet.h common/net.h
+COMMON_HDR = common/packet.h common/net.h common/blast.h
 
-.PHONY: all clean test
+.PHONY: all clean test unit e2e
 
 all: bin/sender bin/receiver
 
@@ -20,11 +20,20 @@ bin/receiver: receiver/receiver.o $(COMMON_OBJ) | bin
 bin/test_packet: tests/test_packet.o $(COMMON_OBJ) | bin
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
+bin/test_blast: tests/test_blast.o $(COMMON_OBJ) | bin
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
 bin:
 	mkdir -p bin
 
-test: bin/test_packet
+test: unit e2e
+
+unit: bin/test_packet bin/test_blast
 	./bin/test_packet
+	./bin/test_blast
+
+e2e: bin/sender bin/receiver
+	sh tests/e2e_single_blast.sh
 
 %.o: %.c $(COMMON_HDR)
 	$(CC) $(CFLAGS) -c -o $@ $<

@@ -9,16 +9,18 @@
  * Roadmap (see PLAN.md):
  *   0.4  recvfrom() one packet and print its decoded fields
  *   1K   FILE_HDR -> create file, agree on M, FILE_HDR_ACK   <- done
- *   2K   DATA -> pwrite records, per-blast bitmap
+ *   2K   DATA -> pwrite records, per-blast bitmap                <- done
  *   3K   IS_BLAST_OVER -> REC_MISS ranges
  *   4K   multi-blast, DISCONNECT + linger
  *   5K   circular buffer + writer thread
  *   6K   statistics + CSV
  */
+#include "blast.h"
 #include "net.h"
 #include "packet.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
@@ -32,7 +34,14 @@
  * if nothing at all arrives for this long. Step 4K reuses this idle timeout. */
 #define IDLE_TIMEOUT_MS 10000
 
-/* One transfer in progress. Later steps add the bitmap, counters, etc. */
+/* Step 2K: a blast arrives as a burst of back-to-back packets. If the
+ * socket's receive buffer is too small the kernel drops what does not fit
+ * before we can read it, so ask for a big one. The send buffer must hold
+ * one REC_MISS (macOS caps a datagram at the send buffer, 9 KB by default). */
+#define RECV_BUF_BYTES (8 << 20)
+#define SEND_BUF_BYTES (1 << 20)
+
+/* One transfer in progress. Later steps add counters, etc. */
 struct session {
     struct sockaddr_storage peer;
     socklen_t               peerlen;
@@ -41,6 +50,11 @@ struct session {
     uint16_t                agreed_m;
     int                     out_fd;
     char                    out_path[PATH_MAX];
+    uint32_t                nrecs;     /* records in the file */
+    struct bitmap           bm;        /* Step 2K: records received in the current blast */
+    uint64_t                recs_written;
+    uint64_t                recs_dup;  /* already had it: not written again */
+    uint64_t                recs_bad;  /* record number past end of file */
 };
 
 static void usage(const char *prog) {
@@ -147,7 +161,115 @@ static int start_session(struct session *s, const struct packet *p,
         close(s->out_fd);
         return -1;
     }
+
+    /* Step 2K: one bit per record of a blast; start on blast 0. */
+    s->nrecs = file_nrecs(h->file_size, h->rec_size);
+    if (bitmap_init(&s->bm, s->agreed_m) < 0) {
+        perror("receiver: bitmap");
+        close(s->out_fd);
+        return -1;
+    }
+    if (s->nrecs > 0)
+        bitmap_reset(&s->bm, 0, blast_end(0, s->agreed_m, s->nrecs));
     return 0;
+}
+
+static void end_session(struct session *s) {
+    bitmap_free(&s->bm);
+    close(s->out_fd);
+}
+
+/* pwrite all of buf, retrying short writes. */
+static int pwrite_full(int fd, const uint8_t *buf, size_t len, off_t off) {
+    while (len > 0) {
+        ssize_t w = pwrite(fd, buf, len, off);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0) {
+            perror("receiver: pwrite");
+            return -1;
+        }
+        buf += w;
+        len -= (size_t)w;
+        off += w;
+    }
+    return 0;
+}
+
+/*
+ * Step 2K: write every record of a DATA packet at rec_no * rec_size and
+ * mark it in the current blast's bitmap. Records are written in place, so
+ * the order they arrive in does not matter.
+ *
+ * Which blast is "current" comes from the record numbers: blasts are
+ * aligned to M (see blast.h), so a record from a later blast means the
+ * sender has moved on, and the bitmap moves with it.
+ * TODO(Kritan, 4K): key the reset on IS_BLAST_OVER's M_st as well.
+ *
+ * A record from an earlier blast (a late duplicate) is written again,
+ * which is harmless: it holds the same bytes.
+ * Returns 0, or -1 on a disk error.
+ */
+static int handle_data(struct session *s, const struct data_pkt *d) {
+    const uint16_t rs = s->hdr.rec_size;
+    const uint8_t *rec = d->records;
+
+    for (int i = 0; i < d->nseg; i++) {
+        /* 64-bit loop variable: end_rec may be UINT32_MAX. */
+        for (uint64_t r = d->seg[i].st_rec; r <= d->seg[i].end_rec; r++, rec += rs) {
+            uint32_t rn = (uint32_t)r;
+            if (rn >= s->nrecs) {
+                s->recs_bad++;
+                continue;
+            }
+
+            uint32_t b_st = blast_start(rn, s->agreed_m);
+            if (b_st > s->bm.m_st)
+                bitmap_reset(&s->bm, b_st, blast_end(b_st, s->agreed_m, s->nrecs));
+
+            if (bitmap_test(&s->bm, rn)) {
+                s->recs_dup++;
+                continue;
+            }
+            uint32_t len = rec_len_in_file(rn, rs, s->hdr.file_size);
+            if (pwrite_full(s->out_fd, rec, len, (off_t)rn * rs) < 0)
+                return -1;
+            bitmap_set(&s->bm, rn);   /* no-op for an earlier blast */
+            s->recs_written++;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Step 2K: answer IS_BLAST_OVER(m_st, m_fin) with a REC_MISS that echoes
+ * the blast. For now the REC_MISS is always empty.
+ * TODO(Kritan, 3K): list the missing ranges from the bitmap.
+ * Returns 0, 1 if the IS_BLAST_OVER was bogus and ignored, -1 on error.
+ */
+static int handle_blast_over(int fd, struct session *s, const struct packet *p) {
+    uint32_t m_st = p->u.blast_over.m_st, m_fin = p->u.blast_over.m_fin;
+
+    if (m_st >= s->nrecs || m_st != blast_start(m_st, s->agreed_m) ||
+        m_fin != blast_end(m_st, s->agreed_m, s->nrecs)) {
+        print_packet("ignoring bad", p);
+        return 1;
+    }
+
+    uint32_t got = 0;
+    if (m_st == s->bm.m_st)
+        got = s->bm.count;
+    printf("receiver: IS_BLAST_OVER(%u, %u): have %u of %u records\n",
+           m_st, m_fin, got, m_fin - m_st + 1);
+
+    static struct packet miss;   /* big: keep off the stack */
+    memset(&miss, 0, sizeof miss);
+    miss.type = PKT_REC_MISS;
+    miss.seq = p->seq;
+    miss.u.rec_miss.m_st = m_st;
+    miss.u.rec_miss.m_fin = m_fin;
+    miss.u.rec_miss.nranges = 0;
+    return send_pkt(fd, &miss, (const struct sockaddr *)&s->peer, s->peerlen) < 0 ? -1 : 0;
 }
 
 int main(int argc, char **argv) {
@@ -190,8 +312,14 @@ int main(int argc, char **argv) {
         close(fd);
         return 1;
     }
-    printf("receiver: listening on port %d, max M=%d, out_dir=%s\n",
-           port, max_m, out_dir);
+    int rcvbuf = set_sockbuf(fd, SO_RCVBUF, RECV_BUF_BYTES);
+    set_sockbuf(fd, SO_SNDBUF, SEND_BUF_BYTES);
+    printf("receiver: listening on port %d, max M=%d, out_dir=%s, rcvbuf=%d\n",
+           port, max_m, out_dir, rcvbuf);
+    if (rcvbuf < RECV_BUF_BYTES)
+        fprintf(stderr, "receiver: warning: asked for a %d-byte receive buffer, got %d; "
+                "an unpaced blast will overflow it (Linux: raise net.core.rmem_max)\n",
+                RECV_BUF_BYTES, rcvbuf);
     fflush(stdout);
 
     static uint8_t buf[MAX_PKT_SIZE];
@@ -266,8 +394,15 @@ int main(int argc, char **argv) {
                 print_packet("ignoring different", &p);
             }
             break;
-        /* TODO(Kritan, 2K): DATA -> pwrite records + bitmap.
-         * TODO(Kritan, 3K/4K): IS_BLAST_OVER, DISCONNECT. */
+        case PKT_DATA:
+            if (handle_data(&s, &p.u.data) < 0)
+                return 1;
+            continue;   /* one per packet: skip the fflush below */
+        case PKT_IS_BLAST_OVER:
+            if (handle_blast_over(fd, &s, &p) < 0)
+                return 1;
+            break;
+        /* TODO(Kritan, 4K): DISCONNECT. */
         default:
             print_packet("ignoring (not handled yet)", &p);
             break;
@@ -275,8 +410,12 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
 
-    if (have_session)
-        close(s.out_fd);
+    if (have_session) {
+        printf("receiver: %llu records written, %llu duplicates, %llu bad\n",
+               (unsigned long long)s.recs_written, (unsigned long long)s.recs_dup,
+               (unsigned long long)s.recs_bad);
+        end_session(&s);
+    }
     close(fd);
     return 0;
 }
