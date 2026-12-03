@@ -35,22 +35,22 @@ At the end of each phase, meet and test the sender and receiver together. Tag th
 
 ## Phase 0: Foundation (Sun Nov 23 – Mon Nov 24)
 
-- [ ] **0.1 (Both)**: Set up the repo with `common/`, `sender/`, `receiver/`, a `Makefile`, a README and `.gitignore`.
+- [x] **0.1 (Both)**: Set up the repo with `common/`, `sender/`, `receiver/`, a `Makefile`, a README and `.gitignore`.
   *Done when:* `make` builds two empty programs, `sender` and `receiver`.
-- [ ] **0.2 (Both)**: Write `common/packet.h`: a 1-byte type enum (`FILE_HDR`, `FILE_HDR_ACK`, `DATA`, `IS_BLAST_OVER`, `REC_MISS`, `DISCONNECT`), a sequence field, constants (`MAX_RECS_PER_PKT = 16`, record sizes 256/512/1024, `M_MIN = 200`, `M_MAX = 10000`) and one struct per packet type. All multi-byte fields use network byte order.
+- [x] **0.2 (Both)**: Write `common/packet.h`: a 1-byte type enum (`FILE_HDR`, `FILE_HDR_ACK`, `DATA`, `IS_BLAST_OVER`, `REC_MISS`, `DISCONNECT`), a sequence field, constants (`MAX_RECS_PER_PKT = 16`, record sizes 256/512/1024, `M_MIN = 200`, `M_MAX = 10000`) and one struct per packet type. All multi-byte fields use network byte order.
   *Done when:* both of us have reviewed and agreed on the header.
-- [ ] **0.3a (Arsh)**: Write serialize/deserialize for `FILE_HDR`, `FILE_HDR_ACK` and `DATA` (segment list `{(st_rec, end_rec), …}` followed by up to 16 records).
+- [x] **0.3a (Arsh)**: Write serialize/deserialize for `FILE_HDR`, `FILE_HDR_ACK` and `DATA` (segment list `{(st_rec, end_rec), …}` followed by up to 16 records).
   *Done when:* a test that packs and unpacks each type passes.
-- [ ] **0.3b (Kritan)**: Write serialize/deserialize for `IS_BLAST_OVER(M_st, M_fin)`, `REC_MISS` (list of ranges) and `DISCONNECT`.
+- [x] **0.3b (Kritan)**: Write serialize/deserialize for `IS_BLAST_OVER(M_st, M_fin)`, `REC_MISS` (list of ranges) and `DISCONNECT`.
   *Done when:* a test that packs and unpacks each type passes.
-- [ ] **0.4 (Both)**: "Hello" UDP test. The sender `sendto`s one packet, and the receiver `recvfrom`s it and prints the decoded fields.
+- [x] **0.4 (Both)**: "Hello" UDP test. The sender `sendto`s one packet, and the receiver `recvfrom`s it and prints the decoded fields.
   *Done when:* it works across two terminals.
 
 ## Phase 1: Setup handshake (Tue Nov 25)
 
-- [ ] **1A (Arsh)**: The sender sends `FILE_HDR` (file size, record size, destination filename, proposed M). It uses `select` with a timeout to retransmit until `FILE_HDR_ACK` arrives. Command-line args: file, host, port, record size, M.
+- [x] **1A (Arsh)**: The sender sends `FILE_HDR` (file size, record size, destination filename, proposed M). It uses `select` with a timeout to retransmit until `FILE_HDR_ACK` arrives. Command-line args: file, host, port, record size, M.
   *Done when:* starting the receiver 5 s after the sender still works, because the sender retries until it connects.
-- [ ] **1K (Kritan)**: The receiver waits for `FILE_HDR`, creates the output file (`ftruncate` to the full size), agrees on `M = min(proposed, own capacity)` and replies `FILE_HDR_ACK`. It re-sends the ACK if a duplicate `FILE_HDR` arrives.
+- [x] **1K (Kritan)**: The receiver waits for `FILE_HDR`, creates the output file (`ftruncate` to the full size), agrees on `M = min(proposed, own capacity)` and replies `FILE_HDR_ACK`. It re-sends the ACK if a duplicate `FILE_HDR` arrives.
   *Done when:* both sides print the same agreed M.
 
 ## Phase 2: One blast, no loss (Wed Nov 26 – Thu Nov 27)
