@@ -82,6 +82,32 @@ int bitmap_test(const struct bitmap *b, uint32_t rec) {
     return (b->bits[i / 8] >> (i % 8)) & 1;
 }
 
+int bitmap_missing(const struct bitmap *b, struct rec_range *out, uint32_t max) {
+    uint32_t n = 0, size = bitmap_size(b);
+    uint32_t i = 0;
+    while (i < size) {
+        /* Skip a run of received records, a whole byte at a time when we can. */
+        if (i % 8 == 0 && i + 8 <= size && b->bits[i / 8] == 0xff) {
+            i += 8;
+            continue;
+        }
+        if ((b->bits[i / 8] >> (i % 8)) & 1) {
+            i++;
+            continue;
+        }
+        /* i starts a gap: find where it ends. */
+        uint32_t st = i;
+        while (i < size && !((b->bits[i / 8] >> (i % 8)) & 1))
+            i++;
+        if (n == max)
+            return -1;
+        out[n].st_rec = b->m_st + st;
+        out[n].end_rec = b->m_st + i - 1;
+        n++;
+    }
+    return (int)n;
+}
+
 uint32_t bitmap_size(const struct bitmap *b) {
     return b->m_st <= b->m_fin ? b->m_fin - b->m_st + 1 : 0;
 }

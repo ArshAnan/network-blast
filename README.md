@@ -34,7 +34,7 @@ make clean
 ```
 
 ```bash
-./bin/receiver [-m max_M] [-d out_dir] [-p loss] [-s seed] <port>
+./bin/receiver [-v] [-m max_M] [-d out_dir] [-p loss] [-s seed] <port>
 ./bin/sender [-g gap_us] [-p loss] [-s seed] <file> <host> <port> <rec_size> <M>
 ```
 
@@ -49,3 +49,6 @@ loaded; lower values are faster but start dropping under load.
 same seed drops the same packets on any machine. Without `-s` the seed changes every run
 and is printed at startup, so a run can be repeated. Both programs print how many packets
 the garbler dropped when they exit.
+
+The receiver prints each REC_MISS it sends: how many records of the blast it has and the
+missing ranges (the first 10, or all of them with `-v`).

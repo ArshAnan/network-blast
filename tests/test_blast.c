@@ -6,6 +6,7 @@
 #include "blast.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 
 static int failures = 0;
 
@@ -82,11 +83,92 @@ static void test_bitmap(void) {
     bitmap_free(&b);
 }
 
+/* ---- Step 3K: bitmap_missing ---- */
+
+static struct rec_range ranges[MAX_MISS_RANGES + 1];
+
+/* 1 if bitmap_missing(b) returns exactly the n expected ranges. */
+static int missing_is(const struct bitmap *b, const struct rec_range *want, int n) {
+    int got = bitmap_missing(b, ranges, MAX_MISS_RANGES);
+    if (got != n)
+        return 0;
+    for (int i = 0; i < n; i++)
+        if (ranges[i].st_rec != want[i].st_rec || ranges[i].end_rec != want[i].end_rec)
+            return 0;
+    return 1;
+}
+
+static void test_missing(void) {
+    struct bitmap b;
+    bitmap_init(&b, M_MAX);
+
+    bitmap_reset(&b, 0, 199);
+    CHECK("missing: nothing received = one range",
+          missing_is(&b, (struct rec_range[]){{0, 199}}, 1));
+
+    for (uint32_t r = 0; r < 200; r++)
+        bitmap_set(&b, r);
+    CHECK("missing: everything received = no ranges", missing_is(&b, NULL, 0));
+
+    /* Have everything except 0, 5-7, 100, 198-199. */
+    bitmap_reset(&b, 0, 199);
+    for (uint32_t r = 0; r < 200; r++)
+        if (!(r == 0 || (r >= 5 && r <= 7) || r == 100 || r >= 198))
+            bitmap_set(&b, r);
+    CHECK("missing: gaps at start, middle, single, end",
+          missing_is(&b, (struct rec_range[]){{0, 0}, {5, 7}, {100, 100}, {198, 199}}, 4));
+
+    /* Later blast: ranges use absolute record numbers. */
+    bitmap_reset(&b, 400, 436);   /* 37 records: not a multiple of 8 */
+    for (uint32_t r = 400; r <= 432; r++)
+        bitmap_set(&b, r);
+    CHECK("missing: absolute numbers, short last blast, tail gap",
+          missing_is(&b, (struct rec_range[]){{433, 436}}, 1));
+
+    /* Worst case: every other record missing in a blast of M_MAX. */
+    bitmap_reset(&b, 0, M_MAX - 1);
+    for (uint32_t r = 1; r < M_MAX; r += 2)
+        bitmap_set(&b, r);
+    int n = bitmap_missing(&b, ranges, MAX_MISS_RANGES);
+    CHECK("missing: worst case fits MAX_MISS_RANGES",
+          n == MAX_MISS_RANGES && ranges[0].st_rec == 0 && ranges[0].end_rec == 0 &&
+          ranges[n - 1].st_rec == M_MAX - 2 && ranges[n - 1].end_rec == M_MAX - 2);
+    CHECK("missing: -1 when ranges do not fit",
+          bitmap_missing(&b, ranges, MAX_MISS_RANGES - 1) == -1);
+
+    /* Random bitmaps against a one-record-at-a-time reference. */
+    srand(412);
+    int ok = 1;
+    for (int t = 0; t < 3000 && ok; t++) {
+        uint32_t size = 1 + (uint32_t)rand() % 300, base = 1000 * (uint32_t)(rand() % 50);
+        int density = rand() % 101;   /* % of records received */
+        bitmap_reset(&b, base, base + size - 1);
+        for (uint32_t r = base; r < base + size; r++)
+            if (rand() % 100 < density)
+                bitmap_set(&b, r);
+
+        struct rec_range want[200];
+        int nw = 0;
+        for (uint32_t r = base; r < base + size; r++) {
+            if (bitmap_test(&b, r))
+                continue;
+            if (nw > 0 && want[nw - 1].end_rec == r - 1)
+                want[nw - 1].end_rec = r;
+            else
+                want[nw++] = (struct rec_range){r, r};
+        }
+        ok = missing_is(&b, want, nw);
+    }
+    CHECK("missing: 3000 random bitmaps match reference", ok);
+    bitmap_free(&b);
+}
+
 int main(void) {
     test_file_nrecs();
     test_rec_len();
     test_blast_bounds();
     test_bitmap();
+    test_missing();
     printf("\n%d failure(s)\n", failures);
     return failures ? 1 : 0;
 }
