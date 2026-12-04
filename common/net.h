@@ -1,8 +1,8 @@
 /*
  * net.h — small UDP helpers shared by sender and receiver (Phase 1).
  *
- * send_pkt() is the single place packets leave the program, so the
- * garbler (Step 3A-1) only has to hook in here.
+ * send_pkt() is the single place packets leave the program; it sends
+ * through the garbler (garbler.h, Step 3A-1).
  */
 #ifndef BLAST_NET_H
 #define BLAST_NET_H
@@ -21,8 +21,8 @@ uint64_t now_us(void);
  */
 int wait_readable(int fd, int timeout_ms);
 
-/* Serialize p and sendto() it. Returns bytes sent or -1.
- * Retries briefly if the OS says its send queue is full (ENOBUFS). */
+/* Serialize p and send it through the garbler, which drops it with
+ * probability p (a drop still counts as sent). Returns bytes or -1. */
 int send_pkt(int fd, const struct packet *p,
              const struct sockaddr *to, socklen_t tolen);
 

@@ -1,19 +1,23 @@
 /*
  * sender.c — BLAST sender. Owner: Arsh
  *
- * Usage: sender [-g gap_us] <file> <host> <port> <rec_size> <M>
+ * Usage: sender [-g gap_us] [-p loss] [-s seed] <file> <host> <port> <rec_size> <M>
  *   -g  microseconds between DATA packets (default DEFAULT_GAP_US, 0 = no pacing)
+ *   -p  garbler: drop each outgoing packet with this probability (default 0)
+ *   -s  garbler seed (default: different every run, and printed)
  *
  * Roadmap (see PLAN.md):
  *   0.4  send one "hello" packet to the receiver
  *   1A   FILE_HDR + retransmit with select() until FILE_HDR_ACK   <- done
  *   2A   one blast of DATA + IS_BLAST_OVER                         <- done
- *   3A   garbler, REC_MISS handling, retransmission
+ *   3A-1 garbler (-p, -s)                                          <- done
+ *   3A-2 REC_MISS handling, retransmission                         <- done
  *   4A   multi-blast loop + DISCONNECT
  *   5A   circular buffer + disk-reader thread
  *   6A   statistics
  */
 #include "blast.h"
+#include "garbler.h"
 #include "net.h"
 #include "packet.h"
 
@@ -33,8 +37,9 @@
 #define HANDSHAKE_RETRY_MS   500
 #define HANDSHAKE_GIVEUP_MS  60000
 
-/* Step 2A: how long to wait for REC_MISS before re-sending IS_BLAST_OVER,
- * and when to give up. (3A-2 builds the full retransmission loop on this.) */
+/* Step 2A/3A-2: how long to wait for REC_MISS before re-sending
+ * IS_BLAST_OVER, and when to give up. The give-up clock restarts every
+ * retransmission round, so a slow but progressing transfer is not cut off. */
 #define BLAST_OVER_RETRY_MS   500
 #define BLAST_OVER_GIVEUP_MS  30000
 
@@ -64,10 +69,13 @@ struct xfer {
     uint8_t                *blast_buf;   /* one blast of records: m * rec_size */
     uint64_t                data_pkts;   /* DATA packets sent */
     unsigned                gap_us;      /* pacing between DATA packets */
+    uint64_t                recs_resent; /* Step 3A-2: records sent again */
+    uint64_t                rounds;      /* Step 3A-2: retransmission rounds */
 };
 
 static void usage(const char *prog) {
-    fprintf(stderr, "usage: %s [-g gap_us] <file> <host> <port> <rec_size> <M>\n", prog);
+    fprintf(stderr, "usage: %s [-g gap_us] [-p loss] [-s seed] "
+            "<file> <host> <port> <rec_size> <M>\n", prog);
     exit(1);
 }
 
@@ -192,38 +200,58 @@ static int read_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin) {
     return 0;
 }
 
-/* Sleep until the monotonic clock reaches t_us (returns at once if past). */
+/* Sleep until the monotonic clock reaches t_us (returns at once if past).
+ * Uses relative nanosleep() because macOS has no clock_nanosleep(). */
 static void sleep_until_us(uint64_t t_us) {
-    struct timespec ts = { (time_t)(t_us / 1000000), (long)(t_us % 1000000) * 1000 };
-    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR)
-        ;
+    for (;;) {
+        uint64_t now = now_us();
+        if (now >= t_us)
+            return;
+        uint64_t d = t_us - now;
+        struct timespec ts = { (time_t)(d / 1000000), (long)(d % 1000000) * 1000 };
+        if (nanosleep(&ts, NULL) == 0)
+            return;   /* interrupted (EINTR): recompute what is left and sleep again */
+    }
 }
 
 /*
- * Step 2A: send records [m_st, m_fin] (already in blast_buf) as DATA
- * packets of up to MAX_RECS_PER_PKT records each, one segment per packet,
- * one packet every x->gap_us microseconds.
+ * Step 2A/3A-2: send the records in ranges[0..n-1] (all inside the blast
+ * starting at m_st, whose records are in blast_buf) as DATA packets, one
+ * every x->gap_us microseconds.
+ *
+ * Each packet carries up to MAX_RECS_PER_PKT records. Records are taken in
+ * order, and each run of consecutive records in a packet is one segment, so
+ * the first send of a blast (one range) gives one-segment packets of 16
+ * records, and a retransmission of scattered gaps packs several short
+ * segments into one packet (16 records means at most 16 segments).
+ * The ranges must be sorted and non-overlapping, as REC_MISS guarantees.
  */
-static int send_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin) {
+static int send_ranges(struct xfer *x, uint32_t m_st,
+                       const struct rec_range *ranges, uint32_t n) {
+    static uint8_t stage[MAX_RECS_PER_PKT * MAX_REC_SIZE];   /* one packet's records */
     struct packet p;
     memset(&p, 0, sizeof p);
     p.type = PKT_DATA;
     p.u.data.rec_size = x->rec_size;
-    p.u.data.nseg = 1;
+    p.u.data.records = stage;
 
+    struct range_cursor c;
+    range_cursor_init(&c, ranges, n);
     uint64_t next = now_us();
-    /* 64-bit loop variable: st + MAX_RECS_PER_PKT must not wrap. */
-    for (uint64_t st = m_st; st <= m_fin; st += MAX_RECS_PER_PKT) {
+    while (range_cursor_next(&c, MAX_RECS_PER_PKT, p.u.data.seg, &p.u.data.nseg) > 0) {
+        /* Copy the segments' records next to each other, in segment order. */
+        uint8_t *dst = stage;
+        for (int i = 0; i < p.u.data.nseg; i++) {
+            const struct rec_range *sg = &p.u.data.seg[i];
+            size_t len = ((size_t)sg->end_rec - sg->st_rec + 1) * x->rec_size;
+            memcpy(dst, x->blast_buf + (size_t)(sg->st_rec - m_st) * x->rec_size, len);
+            dst += len;
+        }
         if (x->gap_us) {
             sleep_until_us(next);
             next += x->gap_us;
         }
-        uint64_t end = st + MAX_RECS_PER_PKT - 1;
-        if (end > m_fin)
-            end = m_fin;
         p.seq = x->seq++;
-        p.u.data.seg[0] = (struct rec_range){(uint32_t)st, (uint32_t)end};
-        p.u.data.records = x->blast_buf + (size_t)(st - m_st) * x->rec_size;
         if (send_pkt(x->fd, &p, (const struct sockaddr *)&x->dst, x->dstlen) < 0)
             return -1;
         x->data_pkts++;
@@ -232,9 +260,15 @@ static int send_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin) {
 }
 
 /*
- * Step 2A: send IS_BLAST_OVER(m_st, m_fin) and wait for the matching
- * REC_MISS, re-sending IS_BLAST_OVER every BLAST_OVER_RETRY_MS. A REC_MISS
- * for a different blast is ignored (see struct rec_miss in packet.h).
+ * Step 2A/3A-2: send IS_BLAST_OVER(m_st, m_fin) and wait for the matching
+ * REC_MISS, re-sending IS_BLAST_OVER every BLAST_OVER_RETRY_MS. Ignored:
+ *  - a REC_MISS for a different blast (see struct rec_miss in packet.h);
+ *  - a REC_MISS answering an IS_BLAST_OVER from an earlier round of this
+ *    blast (the receiver echoes the IS_BLAST_OVER's seq, and seqs only grow).
+ *    Such a late reply may list records that have arrived since; acting on
+ *    it would only resend them for nothing. (An empty late reply would still
+ *    be true, as records never go missing again, but it cannot pass this
+ *    check anyway.)
  * Copies the answer into *miss. Returns 0, or -1 on error / give-up.
  */
 static int end_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin,
@@ -247,6 +281,7 @@ static int end_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin,
     over.u.blast_over = (struct blast_over){m_st, m_fin};
 
     uint64_t start = now_ms();
+    uint32_t round_seq = x->seq;   /* first IS_BLAST_OVER seq of this round */
     int tries = 0;
     while (now_ms() - start < BLAST_OVER_GIVEUP_MS) {
         over.seq = x->seq++;
@@ -278,6 +313,8 @@ static int end_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin,
                 continue;   /* malformed, stranger, or e.g. a late FILE_HDR_ACK */
             if (in.u.rec_miss.m_st != m_st || in.u.rec_miss.m_fin != m_fin)
                 continue;   /* answer to some other blast */
+            if (in.seq < round_seq)
+                continue;   /* answer to an earlier round of this blast */
             *miss = in.u.rec_miss;
             return 0;
         }
@@ -287,12 +324,67 @@ static int end_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin,
     return -1;
 }
 
+/*
+ * Step 3A-2: send blast [m_st, m_fin] until the receiver has all of it.
+ * Round 0 sends every record; each later round resends only the ranges the
+ * last REC_MISS listed, then asks again with IS_BLAST_OVER, until a
+ * REC_MISS comes back empty. Returns 0, or -1 on error / give-up.
+ */
+static int run_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin) {
+    static struct rec_miss miss;   /* big: keep off the stack */
+    static struct rec_range todo[MAX_MISS_RANGES];
+    uint32_t ntodo = 1;
+    todo[0] = (struct rec_range){m_st, m_fin};
+
+    if (read_blast(x, m_st, m_fin) < 0)
+        return -1;
+    for (uint32_t round = 0;; round++) {
+        if (send_ranges(x, m_st, todo, ntodo) < 0 || end_blast(x, m_st, m_fin, &miss) < 0)
+            return -1;
+        if (miss.nranges == 0) {
+            printf("sender: REC_MISS empty: blast (%u, %u) complete after %u "
+                   "retransmission round(s)\n", m_st, m_fin, round);
+            return 0;
+        }
+
+        /* de_rec_miss() already checked the ranges are sorted, disjoint and
+         * inside [m_st, m_fin], so they are safe to resend from blast_buf. */
+        uint64_t count = 0;
+        for (uint16_t i = 0; i < miss.nranges; i++) {
+            todo[i] = miss.ranges[i];
+            count += (uint64_t)todo[i].end_rec - todo[i].st_rec + 1;
+        }
+        ntodo = miss.nranges;
+        x->recs_resent += count;
+        x->rounds++;
+        printf("sender: round %u: REC_MISS lists %llu record(s) in %u range(s):",
+               round + 1, (unsigned long long)count, ntodo);
+        for (uint32_t i = 0; i < ntodo && i < 10; i++)
+            printf(" (%u,%u)", todo[i].st_rec, todo[i].end_rec);
+        printf("%s; resending\n", ntodo > 10 ? " ..." : "");
+    }
+}
+
 int main(int argc, char **argv) {
     long gap_us = DEFAULT_GAP_US;
+    double loss = 0.0;
+    uint64_t seed = garbler_default_seed();
     int opt;
-    while ((opt = getopt(argc, argv, "g:")) != -1) {
+    while ((opt = getopt(argc, argv, "g:p:s:")) != -1) {
         switch (opt) {
         case 'g': gap_us = strtol(optarg, NULL, 10); break;
+        case 'p':
+            if (garbler_parse_prob(optarg, &loss) < 0) {
+                fprintf(stderr, "-p must be a probability in [0, 1)\n");
+                return 1;
+            }
+            break;
+        case 's':
+            if (garbler_parse_seed(optarg, &seed) < 0) {
+                fprintf(stderr, "-s must be an unsigned integer\n");
+                return 1;
+            }
+            break;
         default:  usage(argv[0]);
         }
     }
@@ -347,6 +439,8 @@ int main(int argc, char **argv) {
            "rec_size=%d proposed M=%d gap=%ld us\n",
            path, (long long)st.st_size, (unsigned long long)nrecs,
            host, port, rec_size, m, gap_us);
+    garbler_init(loss, seed, GARBLER_SALT_SENDER);
+    printf("sender: garbler p=%.3f seed=%llu\n", loss, (unsigned long long)seed);
 
     struct sockaddr_storage dst;
     socklen_t dstlen;
@@ -374,6 +468,7 @@ int main(int argc, char **argv) {
 
     int agreed_m = handshake(fd, &dst, dstlen, &hdr);
     if (agreed_m < 0) {
+        garbler_print("sender");
         close(file_fd);
         close(fd);
         return 1;
@@ -408,29 +503,19 @@ int main(int argc, char **argv) {
         printf("sender: file has %u records but one blast is %u; sending only "
                "the first blast (Step 4A sends the rest)\n", x.nrecs, x.m);
 
-    static struct rec_miss miss;
     uint64_t t0 = now_ms();
-    if (read_blast(&x, m_st, m_fin) < 0 || send_blast(&x, m_st, m_fin) < 0 ||
-        end_blast(&x, m_st, m_fin, &miss) < 0) {
+    if (run_blast(&x, m_st, m_fin) < 0) {
         rc = 1;
         goto out;
     }
-    printf("sender: blast (%u, %u): %u records in %llu DATA packets, %llu ms\n",
-           m_st, m_fin, m_fin - m_st + 1, (unsigned long long)x.data_pkts,
+    printf("sender: blast (%u, %u): %u records, %llu resent in %llu round(s), "
+           "%llu DATA packets, %llu ms\n",
+           m_st, m_fin, m_fin - m_st + 1, (unsigned long long)x.recs_resent,
+           (unsigned long long)x.rounds, (unsigned long long)x.data_pkts,
            (unsigned long long)(now_ms() - t0));
 
-    if (miss.nranges == 0) {
-        printf("sender: REC_MISS empty: blast complete\n");
-    } else {
-        /* TODO(Arsh, 3A-2): resend the missing ranges and ask again. */
-        printf("sender: REC_MISS lists %u missing range(s):", miss.nranges);
-        for (uint16_t i = 0; i < miss.nranges; i++)
-            printf(" (%u,%u)", miss.ranges[i].st_rec, miss.ranges[i].end_rec);
-        printf("\nsender: retransmission is not implemented yet (Step 3A-2)\n");
-        rc = 1;
-    }
-
 out:
+    garbler_print("sender");
     free(x.blast_buf);
     close(file_fd);
     close(fd);

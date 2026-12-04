@@ -82,6 +82,57 @@ int bitmap_test(const struct bitmap *b, uint32_t rec) {
     return (b->bits[i / 8] >> (i % 8)) & 1;
 }
 
+int bitmap_missing(const struct bitmap *b, struct rec_range *out, uint32_t max) {
+    uint32_t n = 0, size = bitmap_size(b);
+    uint32_t i = 0;
+    while (i < size) {
+        /* Skip a run of received records, a whole byte at a time when we can. */
+        if (i % 8 == 0 && i + 8 <= size && b->bits[i / 8] == 0xff) {
+            i += 8;
+            continue;
+        }
+        if ((b->bits[i / 8] >> (i % 8)) & 1) {
+            i++;
+            continue;
+        }
+        /* i starts a gap: find where it ends. */
+        uint32_t st = i;
+        while (i < size && !((b->bits[i / 8] >> (i % 8)) & 1))
+            i++;
+        if (n == max)
+            return -1;
+        out[n].st_rec = b->m_st + st;
+        out[n].end_rec = b->m_st + i - 1;
+        n++;
+    }
+    return (int)n;
+}
+
+void range_cursor_init(struct range_cursor *c, const struct rec_range *r, uint32_t n) {
+    c->r = r;
+    c->n = n;
+    c->i = 0;
+    c->next = n ? r[0].st_rec : 0;
+}
+
+uint32_t range_cursor_next(struct range_cursor *c, uint32_t max_recs,
+                           struct rec_range *seg, uint8_t *nseg) {
+    uint32_t got = 0;
+    *nseg = 0;
+    while (got < max_recs && c->i < c->n) {
+        uint64_t end = c->r[c->i].end_rec;   /* 64-bit: end may be UINT32_MAX */
+        uint64_t take = end - c->next + 1;
+        if (take > max_recs - got)
+            take = max_recs - got;
+        seg[(*nseg)++] = (struct rec_range){(uint32_t)c->next, (uint32_t)(c->next + take - 1)};
+        got += (uint32_t)take;
+        c->next += take;
+        if (c->next > end && ++c->i < c->n)
+            c->next = c->r[c->i].st_rec;
+    }
+    return got;
+}
+
 uint32_t bitmap_size(const struct bitmap *b) {
     return b->m_st <= b->m_fin ? b->m_fin - b->m_st + 1 : 0;
 }

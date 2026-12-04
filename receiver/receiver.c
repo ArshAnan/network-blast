@@ -1,21 +1,25 @@
 /*
  * receiver.c — BLAST receiver. Owner: Kritan
  *
- * Usage: receiver [-m max_M] [-d out_dir] <port>
+ * Usage: receiver [-v] [-m max_M] [-d out_dir] [-p loss] [-s seed] <port>
  *   -m  largest blast this receiver accepts (default M_MAX); the agreed M
  *       is min(sender's proposed M, max_M)
  *   -d  directory to write the received file into (default ".")
+ *   -p  garbler: drop each outgoing packet with this probability (default 0)
+ *   -s  garbler seed (default: different every run, and printed)
+ *   -v  print every missing range in each REC_MISS (default: the first few)
  *
  * Roadmap (see PLAN.md):
  *   0.4  recvfrom() one packet and print its decoded fields
  *   1K   FILE_HDR -> create file, agree on M, FILE_HDR_ACK   <- done
  *   2K   DATA -> pwrite records, per-blast bitmap                <- done
- *   3K   IS_BLAST_OVER -> REC_MISS ranges
+ *   3K   IS_BLAST_OVER -> REC_MISS ranges                        <- done
  *   4K   multi-blast, DISCONNECT + linger
  *   5K   circular buffer + writer thread
  *   6K   statistics + CSV
  */
 #include "blast.h"
+#include "garbler.h"
 #include "net.h"
 #include "packet.h"
 
@@ -58,7 +62,7 @@ struct session {
 };
 
 static void usage(const char *prog) {
-    fprintf(stderr, "usage: %s [-m max_M] [-d out_dir] <port>\n", prog);
+    fprintf(stderr, "usage: %s [-v] [-m max_M] [-d out_dir] [-p loss] [-s seed] <port>\n", prog);
     exit(1);
 }
 
@@ -241,10 +245,26 @@ static int handle_data(struct session *s, const struct data_pkt *d) {
     return 0;
 }
 
+/* Step 3K: how many missing ranges to print per REC_MISS without -v. */
+#define PRINT_RANGES 10
+static int verbose = 0;
+
 /*
- * Step 2K: answer IS_BLAST_OVER(m_st, m_fin) with a REC_MISS that echoes
- * the blast. For now the REC_MISS is always empty.
- * TODO(Kritan, 3K): list the missing ranges from the bitmap.
+ * Step 3K: answer IS_BLAST_OVER(m_st, m_fin) with a REC_MISS that echoes the
+ * blast and lists the records of that blast we do not have yet, as sorted,
+ * non-overlapping inclusive ranges (empty = blast complete). Every
+ * IS_BLAST_OVER is answered from the bitmap as it is now, so a duplicate
+ * (the sender timed out, or our REC_MISS was lost) gets an up-to-date reply.
+ *
+ * Which blast the bitmap holds, compared with m_st:
+ *   same     the normal case: report its gaps.
+ *   later    the sender is on a blast none of whose DATA reached us (all
+ *            dropped): move the bitmap there, so every record is missing.
+ *   earlier  a delayed duplicate for a blast we have moved past. The bitmap
+ *            only moves on when DATA of a later blast arrives, and the sender
+ *            only sends that after an empty REC_MISS for this one, so we had
+ *            every record of it: answer empty. (The sender drops replies for
+ *            blasts it is not waiting on anyway; see struct rec_miss.)
  * Returns 0, 1 if the IS_BLAST_OVER was bogus and ignored, -1 on error.
  */
 static int handle_blast_over(int fd, struct session *s, const struct packet *p) {
@@ -256,34 +276,67 @@ static int handle_blast_over(int fd, struct session *s, const struct packet *p) 
         return 1;
     }
 
-    uint32_t got = 0;
-    if (m_st == s->bm.m_st)
-        got = s->bm.count;
-    printf("receiver: IS_BLAST_OVER(%u, %u): have %u of %u records\n",
-           m_st, m_fin, got, m_fin - m_st + 1);
-
     static struct packet miss;   /* big: keep off the stack */
     memset(&miss, 0, sizeof miss);
     miss.type = PKT_REC_MISS;
     miss.seq = p->seq;
     miss.u.rec_miss.m_st = m_st;
     miss.u.rec_miss.m_fin = m_fin;
-    miss.u.rec_miss.nranges = 0;
+
+    uint32_t total = m_fin - m_st + 1, got = total;
+    if (m_st >= s->bm.m_st) {
+        if (m_st > s->bm.m_st)
+            bitmap_reset(&s->bm, m_st, m_fin);
+        int n = bitmap_missing(&s->bm, miss.u.rec_miss.ranges, MAX_MISS_RANGES);
+        if (n < 0) {   /* cannot happen while agreed M <= M_MAX */
+            fprintf(stderr, "receiver: too many missing ranges for one REC_MISS\n");
+            return -1;
+        }
+        miss.u.rec_miss.nranges = (uint16_t)n;
+        got = s->bm.count;
+    }
+
+    const struct rec_miss *rm = &miss.u.rec_miss;
+    printf("receiver: IS_BLAST_OVER(%u, %u): have %u of %u records, "
+           "%u missing in %u range(s)", m_st, m_fin, got, total, total - got, rm->nranges);
+    int shown = verbose ? rm->nranges : (rm->nranges < PRINT_RANGES ? rm->nranges : PRINT_RANGES);
+    for (int i = 0; i < shown; i++)
+        printf(" (%u,%u)", rm->ranges[i].st_rec, rm->ranges[i].end_rec);
+    if (shown < rm->nranges)
+        printf(" ... (-v shows all)");
+    printf("\n");
+
     return send_pkt(fd, &miss, (const struct sockaddr *)&s->peer, s->peerlen) < 0 ? -1 : 0;
 }
 
 int main(int argc, char **argv) {
     const char *out_dir = ".";
     int max_m = M_MAX;
+    double loss = 0.0;
+    uint64_t seed = garbler_default_seed();
     int opt;
 
-    while ((opt = getopt(argc, argv, "m:d:")) != -1) {
+    while ((opt = getopt(argc, argv, "vm:d:p:s:")) != -1) {
         switch (opt) {
+        case 'v': verbose = 1; break;
         case 'm': max_m = atoi(optarg); break;
         case 'd': out_dir = optarg; break;
+        case 'p':
+            if (garbler_parse_prob(optarg, &loss) < 0) {
+                fprintf(stderr, "-p must be a probability in [0, 1)\n");
+                return 1;
+            }
+            break;
+        case 's':
+            if (garbler_parse_seed(optarg, &seed) < 0) {
+                fprintf(stderr, "-s must be an unsigned integer\n");
+                return 1;
+            }
+            break;
         default:  usage(argv[0]);
         }
     }
+    garbler_init(loss, seed, GARBLER_SALT_RECEIVER);
     if (argc - optind != 1)
         usage(argv[0]);
 
@@ -316,6 +369,7 @@ int main(int argc, char **argv) {
     set_sockbuf(fd, SO_SNDBUF, SEND_BUF_BYTES);
     printf("receiver: listening on port %d, max M=%d, out_dir=%s, rcvbuf=%d\n",
            port, max_m, out_dir, rcvbuf);
+    printf("receiver: garbler p=%.3f seed=%llu\n", loss, (unsigned long long)seed);
     if (rcvbuf < RECV_BUF_BYTES)
         fprintf(stderr, "receiver: warning: asked for a %d-byte receive buffer, got %d; "
                 "an unpaced blast will overflow it (Linux: raise net.core.rmem_max)\n",
@@ -416,6 +470,7 @@ int main(int argc, char **argv) {
                (unsigned long long)s.recs_bad);
         end_session(&s);
     }
+    garbler_print("receiver");
     close(fd);
     return 0;
 }
