@@ -18,8 +18,10 @@
  */
 
 /* Step 2A/3A-2: the sender re-sends IS_BLAST_OVER if no REC_MISS arrives
- * within this long. */
+ * within this long. Step 7.1: this is the default; both programs take -t to
+ * change it (the receiver lingers 2 x -t), within [1, RETRY_MS_MAX]. */
 #define BLAST_OVER_RETRY_MS   500
+#define RETRY_MS_MAX          4000
 
 /* Step 1K/4K: after the handshake, the receiver gives up if nothing at all
  * arrives for this long. Phase 4 also uses it as the fallback when every
@@ -40,6 +42,8 @@ _Static_assert(LINGER_MS > BLAST_OVER_RETRY_MS,
                "linger must outlast at least one IS_BLAST_OVER retry");
 _Static_assert(IDLE_TIMEOUT_MS > LINGER_MS,
                "idle timeout is the fallback: it must be longer than the linger");
+_Static_assert(IDLE_TIMEOUT_MS > 2 * RETRY_MS_MAX,
+               "the longest -t linger must still end before the idle timeout");
 _Static_assert(IDLE_TIMEOUT_MS > DISCONNECT_COPIES * DISCONNECT_GAP_MS,
                "the receiver must not idle out while DISCONNECT copies are still coming");
 

@@ -50,19 +50,23 @@ wait_receiver() {
     RPID=
 }
 
-# run_case <name> <size> <rec_size> <M> <sender p> <receiver p> <seed> <disc|idle>
+# run_case <name> <size> <rec_size> <M> <sender p> <receiver p> <seed> <disc|idle> [retry_ms]
+# retry_ms (Step 7.1) is passed to both programs as -t; without it they use
+# the default IS_BLAST_OVER retry from net.h.
 run_case() {
-    name=$1 size=$2 rec=$3 m=$4 ps=$5 pr=$6 seed=$7 how=$8
+    name=$1 size=$2 rec=$3 m=$4 ps=$5 pr=$6 seed=$7 how=$8 t=${9:-}
+    topt=
+    [ -n "$t" ] && topt="-t $t"
     PORT=$((PORT + 1))
     mkdir -p "$TMP/in" "$TMP/out"
     in="$TMP/in/$name.dat"
     out="$TMP/out/$name.dat"
     if [ "$size" -gt 0 ]; then head -c "$size" /dev/urandom > "$in"; else : > "$in"; fi
 
-    "$RECEIVER" -d "$TMP/out" -p "$pr" -s "$seed" "$PORT" > "$TMP/$name.recv.log" 2>&1 &
+    "$RECEIVER" $topt -d "$TMP/out" -p "$pr" -s "$seed" "$PORT" > "$TMP/$name.recv.log" 2>&1 &
     RPID=$!
     t0=$(date +%s)
-    "$SENDER" -p "$ps" -s "$seed" "$in" 127.0.0.1 "$PORT" "$rec" "$m" > "$TMP/$name.send.log" 2>&1
+    "$SENDER" $topt -p "$ps" -s "$seed" "$in" 127.0.0.1 "$PORT" "$rec" "$m" > "$TMP/$name.send.log" 2>&1
     src=$?
     wait_receiver
     secs=$(( $(date +%s) - t0 ))
@@ -79,7 +83,7 @@ run_case() {
     blasts=$(sed -n 's/.* in \([0-9]*\) blast(s).*/\1/p' "$TMP/$name.send.log")
     rounds=$(sed -n 's/.*resent in \([0-9]*\) round(s).*/\1/p' "$TMP/$name.send.log")
 
-    desc="$size bytes, rec $rec, M $m, p $ps/$pr, seed $seed"
+    desc="$size bytes, rec $rec, M $m, p $ps/$pr, seed $seed${t:+, -t $t}"
     if [ "$ok" -eq 1 ]; then
         echo "PASS  $name ($desc: ${blasts:-?} blast(s), ${rounds:-?} round(s), ended by $how, ${secs} s)"
     else
@@ -111,6 +115,13 @@ run_case empty          0       512   200    0     0     10 disc   # no blasts, 
 # Every DISCONNECT copy dropped (this seed drops all 5 at sender p = 0.5):
 # the receiver must still exit 0 on its idle timeout, file complete.
 run_case disconnect_lost 4096   256   200    0.50  0     25 idle
+
+# Step 7.1: a shorter IS_BLAST_OVER retry (-t) on both sides; the receiver
+# lingers 2 x -t. Very short retries mean many duplicate IS_BLAST_OVERs and
+# late REC_MISS replies, which the sender must ignore.
+run_case big_p20_t50   12000000 1024  5000   0.20  0.20  3  disc 50
+run_case many_p20_t5   1000000  512   200    0.20  0.20  6  disc 5
+run_case small_p10_t2000 51300  256   200    0.10  0.10  8  disc 2000
 
 echo
 echo "$failures failure(s)"

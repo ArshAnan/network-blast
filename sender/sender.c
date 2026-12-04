@@ -1,10 +1,12 @@
 /*
  * sender.c — BLAST sender. Owner: Arsh
  *
- * Usage: sender [-g gap_us] [-D read_us] [-p loss] [-s seed] [-c csv] <file> <host> <port> <rec_size> <M>
+ * Usage: sender [-g gap_us] [-D read_us] [-t retry_ms] [-p loss] [-s seed] [-c csv] <file> <host> <port> <rec_size> <M>
  *   -g  microseconds between DATA packets (default DEFAULT_GAP_US, 0 = no pacing)
  *   -D  disk-reader delay per record in microseconds (default 0); makes the
  *       reader slower than the network, so packets carry fewer than 16 records
+ *   -t  re-send IS_BLAST_OVER after this many ms without a REC_MISS
+ *       (default BLAST_OVER_RETRY_MS, Step 7.1)
  *   -p  garbler: drop each outgoing packet with this probability (default 0)
  *   -s  garbler seed (default: different every run, and printed)
  *   -c  append one CSV line of statistics for this run to this file (Step 6A)
@@ -50,7 +52,7 @@
 #define HANDSHAKE_GIVEUP_MS  60000
 
 /* Step 2A/3A-2: when to give up waiting for REC_MISS (the retry interval,
- * BLAST_OVER_RETRY_MS, is in net.h). The give-up clock restarts every
+ * BLAST_OVER_RETRY_MS by default, is in net.h; -t changes it). The give-up clock restarts every
  * retransmission round, so a slow but progressing transfer is not cut off. */
 #define BLAST_OVER_GIVEUP_MS  30000
 
@@ -83,6 +85,7 @@ struct xfer {
     uint32_t                seq;         /* next packet seq */
     uint64_t                data_pkts;   /* DATA packets sent */
     unsigned                gap_us;      /* pacing between DATA packets */
+    unsigned                retry_ms;    /* Step 7.1: IS_BLAST_OVER retry (-t) */
     uint64_t                recs_resent; /* Step 3A-2: records sent again */
     uint64_t                rounds;      /* Step 3A-2: retransmission rounds */
     uint64_t                blast_overs; /* Step 6A: IS_BLAST_OVER packets sent */
@@ -111,7 +114,7 @@ struct xfer {
 };
 
 static void usage(const char *prog) {
-    fprintf(stderr, "usage: %s [-g gap_us] [-D read_us] [-p loss] [-s seed] [-c csv] "
+    fprintf(stderr, "usage: %s [-g gap_us] [-D read_us] [-t retry_ms] [-p loss] [-s seed] [-c csv] "
             "<file> <host> <port> <rec_size> <M>\n", prog);
     exit(1);
 }
@@ -448,7 +451,7 @@ static int send_fresh(struct xfer *x, uint32_t m_st, uint32_t m_fin) {
 
 /*
  * Step 2A/3A-2: send IS_BLAST_OVER(m_st, m_fin) and wait for the matching
- * REC_MISS, re-sending IS_BLAST_OVER every BLAST_OVER_RETRY_MS. Ignored:
+ * REC_MISS, re-sending IS_BLAST_OVER every x->retry_ms (-t). Ignored:
  *  - a REC_MISS for a different blast (see struct rec_miss in packet.h);
  *  - a REC_MISS answering an IS_BLAST_OVER from an earlier round of this
  *    blast (the receiver echoes the IS_BLAST_OVER's seq, and seqs only grow).
@@ -481,7 +484,7 @@ static int end_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin,
                    m_st, m_fin, tries);
         }
 
-        uint64_t deadline = now_ms() + BLAST_OVER_RETRY_MS;
+        uint64_t deadline = now_ms() + x->retry_ms;
         for (;;) {
             uint64_t now = now_ms();
             if (now >= deadline)
@@ -581,7 +584,7 @@ static int send_disconnect(struct xfer *x) {
 
 /* Step 6A: the CSV columns, in the order write_csv() prints them. */
 #define SENDER_CSV_HEADER \
-    "unix_time,file,file_bytes,rec_size,M,p,seed,gap_us,read_us,records,blasts," \
+    "unix_time,file,file_bytes,rec_size,M,p,seed,gap_us,read_us,timeout_ms,records,blasts," \
     "pkts_sent,pkts_dropped,data_pkts,blast_overs,blast_over_timeouts,rec_miss," \
     "disconnects,recs_resent,rounds,handshake_tries,handshake_ms,transfer_ms," \
     "throughput_MBps,ok"
@@ -623,13 +626,14 @@ static int write_csv(const char *path, const struct xfer *x, const struct run *r
     struct garbler_stats g = garbler_stats();
     char qname[2 * MAX_FILENAME_LEN + 3];
     return csv_append(path, SENDER_CSV_HEADER,
-        "%lld,%s,%llu,%u,%u,%.4f,%llu,%u,%u,%u,%u,"
+        "%lld,%s,%llu,%u,%u,%.4f,%llu,%u,%u,%u,%u,%u,"
         "%llu,%llu,%llu,%llu,%llu,%llu,"
         "%llu,%llu,%llu,%d,%.3f,%.3f,"
         "%.4f,%d",
         (long long)time(NULL), csv_quote(r->name, qname, sizeof qname),
         (unsigned long long)x->file_size, x->rec_size, x->m, r->loss,
-        (unsigned long long)r->seed, x->gap_us, x->read_delay_us, x->nrecs, r->nblasts,
+        (unsigned long long)r->seed, x->gap_us, x->read_delay_us, x->retry_ms,
+        x->nrecs, r->nblasts,
         (unsigned long long)g.packets, (unsigned long long)g.dropped,
         (unsigned long long)x->data_pkts, (unsigned long long)x->blast_overs,
         (unsigned long long)x->bo_timeouts, (unsigned long long)x->rec_miss,
@@ -641,15 +645,17 @@ static int write_csv(const char *path, const struct xfer *x, const struct run *r
 int main(int argc, char **argv) {
     long gap_us = DEFAULT_GAP_US;
     long read_us = 0;
+    long retry_ms = BLAST_OVER_RETRY_MS;
     double loss = 0.0;
     uint64_t seed = garbler_default_seed();
     const char *csv_path = NULL;
     int opt;
-    while ((opt = getopt(argc, argv, "g:D:p:s:c:")) != -1) {
+    while ((opt = getopt(argc, argv, "g:D:t:p:s:c:")) != -1) {
         switch (opt) {
         case 'c': csv_path = optarg; break;
         case 'g': gap_us = strtol(optarg, NULL, 10); break;
         case 'D': read_us = strtol(optarg, NULL, 10); break;
+        case 't': retry_ms = strtol(optarg, NULL, 10); break;
         case 'p':
             if (garbler_parse_prob(optarg, &loss) < 0) {
                 fprintf(stderr, "-p must be a probability in [0, 1)\n");
@@ -673,6 +679,10 @@ int main(int argc, char **argv) {
     }
     if (read_us < 0 || read_us > 1000000) {
         fprintf(stderr, "read_us must be in [0, 1000000]\n");
+        return 1;
+    }
+    if (retry_ms < 1 || retry_ms > RETRY_MS_MAX) {
+        fprintf(stderr, "retry_ms must be in [1, %d]\n", RETRY_MS_MAX);
         return 1;
     }
 
@@ -717,9 +727,9 @@ int main(int argc, char **argv) {
     }
 
     printf("sender: file=%s (%lld bytes, %llu records) host=%s port=%s "
-           "rec_size=%d proposed M=%d gap=%ld us\n",
+           "rec_size=%d proposed M=%d gap=%ld us retry=%ld ms\n",
            path, (long long)st.st_size, (unsigned long long)nrecs,
-           host, port, rec_size, m, gap_us);
+           host, port, rec_size, m, gap_us, retry_ms);
     garbler_init(loss, seed, GARBLER_SALT_SENDER);
     printf("sender: garbler p=%.3f seed=%llu\n", loss, (unsigned long long)seed);
 
@@ -764,6 +774,7 @@ int main(int argc, char **argv) {
         .file_size = (uint64_t)st.st_size, .rec_size = (uint16_t)rec_size,
         .m = (uint16_t)agreed_m, .nrecs = (uint32_t)nrecs, .seq = hdr.seq + 1,
         .gap_us = (unsigned)gap_us, .read_delay_us = (unsigned)read_us,
+        .retry_ms = (unsigned)retry_ms,
     };
     int rc = 0;
 

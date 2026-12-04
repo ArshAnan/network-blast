@@ -1,10 +1,12 @@
 /*
  * receiver.c — BLAST receiver. Owner: Kritan
  *
- * Usage: receiver [-v] [-m max_M] [-d out_dir] [-p loss] [-s seed] [-W write_us] [-c csv] <port>
+ * Usage: receiver [-v] [-m max_M] [-d out_dir] [-t retry_ms] [-p loss] [-s seed] [-W write_us] [-c csv] <port>
  *   -m  largest blast this receiver accepts (default M_MAX); the agreed M
  *       is min(sender's proposed M, max_M)
  *   -d  directory to write the received file into (default ".")
+ *   -t  the sender's IS_BLAST_OVER retry in ms; the receiver lingers 2x this
+ *       after DISCONNECT (default BLAST_OVER_RETRY_MS, so LINGER_MS; Step 7.1)
  *   -p  garbler: drop each outgoing packet with this probability (default 0)
  *   -s  garbler seed (default: different every run, and printed)
  *   -v  print every missing range in each REC_MISS (default: the first few)
@@ -13,7 +15,7 @@
  *   -c  append one CSV line of statistics for this run to this file (Step 6K)
  *
  * Serves one transfer, then exits: 0 if every record of the file arrived
- * and was written to disk, 1 otherwise (Steps 4K, 5K). It exits after lingering LINGER_MS past the first
+ * and was written to disk, 1 otherwise (Steps 4K, 5K). It exits after lingering 2 x retry_ms past the first
  * DISCONNECT, or, if no DISCONNECT ever arrives, after IDLE_TIMEOUT_MS of
  * silence (see net.h).
  *
@@ -101,7 +103,7 @@ struct session {
 static void *writer_main(void *arg);
 
 static void usage(const char *prog) {
-    fprintf(stderr, "usage: %s [-v] [-m max_M] [-d out_dir] [-p loss] [-s seed] "
+    fprintf(stderr, "usage: %s [-v] [-m max_M] [-d out_dir] [-t retry_ms] [-p loss] [-s seed] "
             "[-W write_us] [-c csv] <port>\n", prog);
     exit(1);
 }
@@ -569,14 +571,16 @@ int main(int argc, char **argv) {
     double loss = 0.0;
     uint64_t seed = garbler_default_seed();
     long write_us = 0;
+    long retry_ms = BLAST_OVER_RETRY_MS;
     const char *csv_path = NULL;
     int opt;
 
-    while ((opt = getopt(argc, argv, "vm:d:p:s:W:c:")) != -1) {
+    while ((opt = getopt(argc, argv, "vm:d:t:p:s:W:c:")) != -1) {
         switch (opt) {
         case 'c': csv_path = optarg; break;
         case 'v': verbose = 1; break;
         case 'W': write_us = strtol(optarg, NULL, 10); break;
+        case 't': retry_ms = strtol(optarg, NULL, 10); break;
         case 'm': max_m = atoi(optarg); break;
         case 'd': out_dir = optarg; break;
         case 'p':
@@ -611,6 +615,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "max_M must be in [%d, %d]\n", M_MIN, M_MAX);
         return 1;
     }
+    if (retry_ms < 1 || retry_ms > RETRY_MS_MAX) {
+        fprintf(stderr, "retry_ms must be in [1, %d]\n", RETRY_MS_MAX);
+        return 1;
+    }
+    const int linger_ms = (int)(2 * retry_ms);   /* Step 7.1: LINGER_MS by default */
 
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
@@ -643,7 +652,7 @@ int main(int argc, char **argv) {
     int have_session = 0;
     char who[INET6_ADDRSTRLEN + 8];
     int rc = 1;                  /* exit status: 0 only if the file is complete */
-    int lingering = 0;           /* Step 4K: got DISCONNECT, waiting out LINGER_MS */
+    int lingering = 0;           /* Step 4K: got DISCONNECT, waiting out linger_ms */
     uint64_t linger_until = 0;
     uint64_t disconnects = 0;    /* DISCONNECT copies received */
 
@@ -754,7 +763,7 @@ int main(int argc, char **argv) {
             break;
         case PKT_DISCONNECT:
             /* Step 4K: the sender got an empty REC_MISS for the last blast.
-             * Stay LINGER_MS to answer delayed or duplicate IS_BLAST_OVERs
+             * Stay linger_ms to answer delayed or duplicate IS_BLAST_OVERs
              * (handled above as usual), then exit. Later copies are ignored. */
             disconnects++;
             if (lingering)
@@ -766,9 +775,9 @@ int main(int argc, char **argv) {
                 goto done;
             }
             lingering = 1;
-            linger_until = now_ms() + LINGER_MS;
+            linger_until = now_ms() + linger_ms;
             printf("receiver: DISCONNECT: all %u records arrived; lingering %d ms\n",
-                   s.nrecs, LINGER_MS);
+                   s.nrecs, linger_ms);
             break;
         default:
             print_packet("ignoring (not handled yet)", &p);
