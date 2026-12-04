@@ -27,7 +27,7 @@ BLAST: a fast file-transfer protocol over UDP, written in C on Linux. We measure
 | Sun Nov 30 – Mon Dec 1 | 4. Full file + teardown | 4A | 4K | `v1.0-working` |
 | Tue Dec 2 – Wed Dec 3 | 5. Async buffers | 5A | 5K | `v1.1-async` |
 | Wed Dec 3 | 6. Statistics | 6A | 6K | `v1.2-stats` |
-| Thu Dec 4 – Sat Dec 6 | 7. Experiments + report | 7A | 7K-1, 7K-2 | `v2.0-final` |
+| Thu Dec 4 – Sat Dec 6 | 7. Experiments + report | 7.0–7.6 | 7.0–7.6 | `v2.0-final` |
 
 At the end of each phase, meet and test the sender and receiver together. Tag the phase only when its "Done when" checks pass.
 
@@ -96,12 +96,56 @@ At the end of each phase, meet and test the sender and receiver together. Tag th
 
 ## Phase 7: Experiments + report (Thu Dec 4 – Sat Dec 6)
 
-- [ ] **7K-1 (Kritan)**: `run_experiments.sh` runs p = 0, 1, 2, 5, 10, 15 and 20%, 3 runs each, with an `md5sum` check after every run.
-  *Done when:* all 21 runs are logged and verified.
-- [ ] **7K-2 (Kritan)**: A plot script (Python + matplotlib) that averages the 3 runs per p and draws average throughput vs. loss rate.
-  *Done when:* the graph PNG is produced.
-- [ ] **7A (Arsh)**: Write the report: overview, packet formats, state-machine diagrams, buffers, garbler, results and discussion. Kritan writes the results section from 7K.
-  *Done when:* the final PDF is done and both of us have reviewed it.
+What the project PDF still needs from us: (1) throughput measured at various packet-loss rates, (2) per-run statistics on packets lost and throughput, (3) a graph of throughput vs. loss rate, (4) a report that (5) includes the source and (6) states each student's distinct role.
+
+Pilot (Linux, loopback, 12 MB, rec 1024, M 5000, 500 ms timeout, garbler on both sides): p = 1–10% → 287–320 MB/s with 0 IS_BLAST_OVER timeouts; p = 20% → 2.6 MB/s (9 timeouts); 30% → 1.6 MB/s; 50% → 0.19 MB/s (126 timeouts, 64 s). The whole transfer takes ~40 ms, so a single 500 ms timeout costs 12× the transfer itself. Near the cliff a run either has no timeouts or several, so we need more runs there and should plot medians with min–max, not a mean of 3.
+
+- [ ] **7.0 Fix the experiment setup** and write it in the report.
+  - Run on **Linux** (the PDF requires it; macOS socket buffers behave differently). Record CPU, kernel, `net.core.rmem_max`, and that it is loopback (127.0.0.1), not two machines.
+  - Garbler on **both** sides with the same p and different seeds (the network can drop any packet, data or control).
+  - Main curve: one 12 MB random file (PDF: 10–15 MB), rec size 1024, M 5000, `-g 50`.
+  *Done when:* these are written at the top of `run_experiments.sh`.
+- [ ] **7.1 (recommended) Make the IS_BLAST_OVER timeout a flag.** Add `-t <ms>` to the sender (default `BLAST_OVER_RETRY_MS` = 500) and to the receiver (linger = 2 × t). This lets us run a second series with a short timeout (e.g. 50 ms) to show the cliff is the timeout, not the protocol.
+  *Done when:* `make test` passes and a 12 MB run at p = 20% with `-t 50` has a matching md5.
+- [ ] **7.2 `run_experiments.sh`.**
+  - Build, create the test file once, save its md5.
+  - p = 0, 1, 2, 5, 10, 15, 20, 25, 30, 40, 50%. 5 runs per p; 10 runs at 15–30% (where results are bimodal).
+  - Each run: a fresh output dir and port; start the receiver (`-p`, `-s`, `-c results/receiver.csv`), wait 0.2 s, run the sender (`-p`, `-s`, `-c results/sender.csv`), wait for the receiver.
+  - Deterministic seeds (e.g. sender seed = 1000 × run + p index, receiver seed = sender seed + 500) so any run can be repeated.
+  - After every run check both exit codes and the md5; log `p, run, seeds, md5_ok, exit codes` to `results/runs.log`. Kill a stray receiver if the sender fails.
+  - If 7.1 is done, run the same sweep again with `-t 50` (add a `timeout_ms` column or separate CSVs).
+  - Expect ~10–15 min per 500 ms series (each 50% run takes ~65 s).
+  *Done when:* every planned run is logged, every md5 matches, and the CSVs have one row per run.
+- [ ] **7.3 `plot_results.py`** (Python + matplotlib, reads only the CSVs).
+  - **Fig. 1 (required): throughput vs. loss rate.** Median per p with min–max bars, each run as a faint dot, **log y-axis** (values span 0.2–320 MB/s), one line per timeout series.
+  - Fig. 2: IS_BLAST_OVER timeouts and records retransmitted vs. p (explains the cliff).
+  - `results/summary.csv` + a markdown table, per p: runs, median/mean/min/max throughput, packets sent, packets lost (sender + receiver garbler drops), records resent, timeouts.
+  *Done when:* the PNGs and the summary table are produced from a clean run of the script.
+- [ ] **7.4 Sanity-check the numbers** before writing them up.
+  - p = 0 should sit near the pacing ceiling: 16 KB per 50 µs ≈ 327 MB/s. Say in the report that this, not the network, limits the flat part of the curve.
+  - Measured drop rate (`pkts_dropped / pkts_sent`) ≈ p on each side.
+  - `ok = 1` and `complete = 1` in every row.
+  - Optional: kernel drops = sender DATA sent − garbler drops vs. receiver DATA received.
+  *Done when:* any surprise is explained or fixed and re-run.
+- [ ] **7.5 Write the report** (final PDF). Sections mapped to the PDF:
+  1. Overview: BLAST, its 3 phases, why UDP instead of TCP.
+  2. Packet formats: one table per type (fields, sizes, network byte order, segment list, REC_MISS ranges).
+  3. State machines: sender and receiver diagrams with every timeout (FILE_HDR retry 500 ms / give-up 60 s, IS_BLAST_OVER retry, linger 1 s, idle 10 s) and how they map to UNIX calls (`socket`, `sendto`/`recvfrom`, `select` timeouts in place of `alarm`, with the reason, `pwrite`, pthreads).
+  4. Buffers B′: reader/writer threads (PDF Fig. 1), why packets carry 1–16 records, the `-D`/`-W` tests.
+  5. Garbler: seeded RNG, applies to data and control packets on both sides.
+  6. Testing: unit, end-to-end and ThreadSanitizer tests; md5 at every loss rate.
+  7. Experiment setup (from 7.0).
+  8. Results: Fig. 1, Fig. 2, the summary table; full per-run table (packets lost, throughput) in an appendix.
+  9. Discussion: pacing-limited flat region, timeout-driven cliff, what the short-timeout series shows, limitations (loopback, independent random loss, fixed timeout).
+  10. **Team roles (required):** each student's distinct role, checked against the git history.
+  11. **Appendix: source** (listing or attached zip, as the PDF asks).
+  *Done when:* both of us have reviewed the final PDF.
+- [ ] **7.6 Wrap up the repo.**
+  - Commit `run_experiments.sh`, `plot_results.py`, `results/` CSVs, log and PNGs (change the `.gitignore` line `results/*.csv` so the data is kept).
+  - README: how to run the experiments and the plot, and the headline result.
+  - From a clean clone on Linux: `make test` and `make tsan` pass.
+  - Tick this file, tag `v2.0-final`, and make the source zip with `git archive --format=zip -o blast-src.zip v2.0-final`.
+  *Done when:* the PDF and the source zip are submitted.
 
 🏁 **Tag `v2.0-final`.**
 
