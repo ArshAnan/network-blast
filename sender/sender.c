@@ -37,10 +37,9 @@
 #define HANDSHAKE_RETRY_MS   500
 #define HANDSHAKE_GIVEUP_MS  60000
 
-/* Step 2A/3A-2: how long to wait for REC_MISS before re-sending
- * IS_BLAST_OVER, and when to give up. The give-up clock restarts every
+/* Step 2A/3A-2: when to give up waiting for REC_MISS (the retry interval,
+ * BLAST_OVER_RETRY_MS, is in net.h). The give-up clock restarts every
  * retransmission round, so a slow but progressing transfer is not cut off. */
-#define BLAST_OVER_RETRY_MS   500
 #define BLAST_OVER_GIVEUP_MS  30000
 
 /* Socket send buffer. macOS caps a UDP datagram at the send buffer size

@@ -34,10 +34,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-/* Step 1K: after the handshake, keep answering duplicate FILE_HDRs; exit
- * if nothing at all arrives for this long. Step 4K reuses this idle timeout. */
-#define IDLE_TIMEOUT_MS 10000
-
 /* Step 2K: a blast arrives as a burst of back-to-back packets. If the
  * socket's receive buffer is too small the kernel drops what does not fit
  * before we can read it, so ask for a big one. The send buffer must hold
