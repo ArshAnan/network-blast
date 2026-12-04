@@ -1,12 +1,13 @@
 /*
  * sender.c — BLAST sender. Owner: Arsh
  *
- * Usage: sender [-g gap_us] [-D read_us] [-p loss] [-s seed] <file> <host> <port> <rec_size> <M>
+ * Usage: sender [-g gap_us] [-D read_us] [-p loss] [-s seed] [-c csv] <file> <host> <port> <rec_size> <M>
  *   -g  microseconds between DATA packets (default DEFAULT_GAP_US, 0 = no pacing)
  *   -D  disk-reader delay per record in microseconds (default 0); makes the
  *       reader slower than the network, so packets carry fewer than 16 records
  *   -p  garbler: drop each outgoing packet with this probability (default 0)
  *   -s  garbler seed (default: different every run, and printed)
+ *   -c  append one CSV line of statistics for this run to this file (Step 6A)
  *
  * Roadmap (see PLAN.md):
  *   0.4  send one "hello" packet to the receiver
@@ -16,19 +17,20 @@
  *   3A-2 REC_MISS handling, retransmission                         <- done
  *   4A   multi-blast loop + DISCONNECT                             <- done
  *   5A   circular buffer + disk-reader thread                      <- done
+ *   6A   statistics: counters printed at exit, -c CSV line          <- done
  *
  * Threads (Step 5A): a disk-reader thread fills the record buffer B'
  * (recbuf.h) in file order; the main thread does all the networking and
  * sends whatever records are ready, 1-16 per DATA packet. Only the main
  * thread ever sends or receives packets (the garbler and seq are not
  * thread-safe).
- *   6A   statistics
  */
 #include "blast.h"
 #include "garbler.h"
 #include "net.h"
 #include "packet.h"
 #include "recbuf.h"
+#include "stats.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -83,6 +85,10 @@ struct xfer {
     unsigned                gap_us;      /* pacing between DATA packets */
     uint64_t                recs_resent; /* Step 3A-2: records sent again */
     uint64_t                rounds;      /* Step 3A-2: retransmission rounds */
+    uint64_t                blast_overs; /* Step 6A: IS_BLAST_OVER packets sent */
+    uint64_t                bo_timeouts; /* Step 6A: of those, re-sent after no REC_MISS */
+    uint64_t                rec_miss;    /* Step 6A: REC_MISS replies acted on */
+    uint64_t                disconnects; /* Step 6A: DISCONNECT copies sent */
 
     /* Step 5A: the record buffer B' and the disk-reader thread. Fields
      * marked (mu) are shared with the reader: hold mu to touch them. */
@@ -105,7 +111,7 @@ struct xfer {
 };
 
 static void usage(const char *prog) {
-    fprintf(stderr, "usage: %s [-g gap_us] [-D read_us] [-p loss] [-s seed] "
+    fprintf(stderr, "usage: %s [-g gap_us] [-D read_us] [-p loss] [-s seed] [-c csv] "
             "<file> <host> <port> <rec_size> <M>\n", prog);
     exit(1);
 }
@@ -151,7 +157,7 @@ static int udp_socket_for(const char *host, const char *port,
  * Returns the agreed M, or -1 on error / give-up.
  */
 static int handshake(int fd, const struct sockaddr_storage *dst, socklen_t dstlen,
-                     const struct packet *hdr) {
+                     const struct packet *hdr, int *tries_out) {
     static uint8_t buf[MAX_PKT_SIZE];
     uint64_t start = now_ms();
     int tries = 0;
@@ -195,12 +201,14 @@ static int handshake(int fd, const struct sockaddr_storage *dst, socklen_t dstle
             }
             printf("sender: got FILE_HDR_ACK after %d tr%s\n",
                    tries, tries == 1 ? "y" : "ies");
+            *tries_out = tries;
             return m;
         }
     }
 
     fprintf(stderr, "sender: no FILE_HDR_ACK after %d s (%d tries); giving up\n",
             HANDSHAKE_GIVEUP_MS / 1000, tries);
+    *tries_out = tries;
     return -1;
 }
 
@@ -466,9 +474,12 @@ static int end_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin,
         over.seq = x->seq++;
         if (send_pkt(x->fd, &over, (const struct sockaddr *)&x->dst, x->dstlen) < 0)
             return -1;
-        if (++tries > 1)
+        x->blast_overs++;
+        if (++tries > 1) {
+            x->bo_timeouts++;
             printf("sender: no REC_MISS yet, re-sent IS_BLAST_OVER(%u, %u) (try %d)\n",
                    m_st, m_fin, tries);
+        }
 
         uint64_t deadline = now_ms() + BLAST_OVER_RETRY_MS;
         for (;;) {
@@ -495,6 +506,7 @@ static int end_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin,
             if (in.seq < round_seq)
                 continue;   /* answer to an earlier round of this blast */
             *miss = in.u.rec_miss;
+            x->rec_miss++;
             return 0;
         }
     }
@@ -561,9 +573,69 @@ static int send_disconnect(struct xfer *x) {
         p.seq = x->seq++;
         if (send_pkt(x->fd, &p, (const struct sockaddr *)&x->dst, x->dstlen) < 0)
             return -1;
+        x->disconnects++;
     }
     printf("sender: sent %d DISCONNECT copies\n", DISCONNECT_COPIES);
     return 0;
+}
+
+/* Step 6A: the CSV columns, in the order write_csv() prints them. */
+#define SENDER_CSV_HEADER \
+    "unix_time,file,file_bytes,rec_size,M,p,seed,gap_us,read_us,records,blasts," \
+    "pkts_sent,pkts_dropped,data_pkts,blast_overs,blast_over_timeouts,rec_miss," \
+    "disconnects,recs_resent,rounds,handshake_tries,handshake_ms,transfer_ms," \
+    "throughput_MBps,ok"
+
+/* What main() measured around the transfer, for print_stats()/write_csv(). */
+struct run {
+    const char *name;            /* file name sent */
+    double      loss;
+    uint64_t    seed;
+    unsigned    nblasts;
+    int         hs_tries;
+    uint64_t    hs_us;           /* first FILE_HDR to FILE_HDR_ACK */
+    uint64_t    xfer_us;         /* end of handshake to last empty REC_MISS */
+    int         ok;              /* every blast confirmed complete; if not,
+                                    throughput is reported as 0, like the
+                                    receiver does for an incomplete file */
+};
+
+/* Step 6A: the counters, printed when the sender exits. */
+static void print_stats(const struct xfer *x, const struct run *r) {
+    struct garbler_stats g = garbler_stats();
+    printf("sender: stats: %llu packets sent (%llu dropped by garbler), "
+           "%llu DATA, %llu IS_BLAST_OVER (%llu after a timeout), %llu REC_MISS "
+           "received, %llu DISCONNECT\n",
+           (unsigned long long)g.packets, (unsigned long long)g.dropped,
+           (unsigned long long)x->data_pkts, (unsigned long long)x->blast_overs,
+           (unsigned long long)x->bo_timeouts, (unsigned long long)x->rec_miss,
+           (unsigned long long)x->disconnects);
+    printf("sender: stats: %llu of %u records retransmitted in %llu round(s), "
+           "handshake %d tr%s / %.1f ms, transfer %.1f ms, %.2f MB/s%s\n",
+           (unsigned long long)x->recs_resent, x->nrecs, (unsigned long long)x->rounds,
+           r->hs_tries, r->hs_tries == 1 ? "y" : "ies", (double)r->hs_us / 1e3,
+           (double)r->xfer_us / 1e3, r->ok ? mbps(x->file_size, r->xfer_us) : 0.0,
+           r->ok ? "" : " [FAILED]");
+}
+
+/* Step 6A: append this run's line to the -c file. */
+static int write_csv(const char *path, const struct xfer *x, const struct run *r) {
+    struct garbler_stats g = garbler_stats();
+    char qname[2 * MAX_FILENAME_LEN + 3];
+    return csv_append(path, SENDER_CSV_HEADER,
+        "%lld,%s,%llu,%u,%u,%.4f,%llu,%u,%u,%u,%u,"
+        "%llu,%llu,%llu,%llu,%llu,%llu,"
+        "%llu,%llu,%llu,%d,%.3f,%.3f,"
+        "%.4f,%d",
+        (long long)time(NULL), csv_quote(r->name, qname, sizeof qname),
+        (unsigned long long)x->file_size, x->rec_size, x->m, r->loss,
+        (unsigned long long)r->seed, x->gap_us, x->read_delay_us, x->nrecs, r->nblasts,
+        (unsigned long long)g.packets, (unsigned long long)g.dropped,
+        (unsigned long long)x->data_pkts, (unsigned long long)x->blast_overs,
+        (unsigned long long)x->bo_timeouts, (unsigned long long)x->rec_miss,
+        (unsigned long long)x->disconnects, (unsigned long long)x->recs_resent,
+        (unsigned long long)x->rounds, r->hs_tries, (double)r->hs_us / 1e3,
+        (double)r->xfer_us / 1e3, r->ok ? mbps(x->file_size, r->xfer_us) : 0.0, r->ok);
 }
 
 int main(int argc, char **argv) {
@@ -571,9 +643,11 @@ int main(int argc, char **argv) {
     long read_us = 0;
     double loss = 0.0;
     uint64_t seed = garbler_default_seed();
+    const char *csv_path = NULL;
     int opt;
-    while ((opt = getopt(argc, argv, "g:D:p:s:")) != -1) {
+    while ((opt = getopt(argc, argv, "g:D:p:s:c:")) != -1) {
         switch (opt) {
+        case 'c': csv_path = optarg; break;
         case 'g': gap_us = strtol(optarg, NULL, 10); break;
         case 'D': read_us = strtol(optarg, NULL, 10); break;
         case 'p':
@@ -673,7 +747,10 @@ int main(int argc, char **argv) {
     hdr.u.file_hdr.proposed_m = (uint16_t)m;
     strcpy(hdr.u.file_hdr.filename, name);
 
-    int agreed_m = handshake(fd, &dst, dstlen, &hdr);
+    struct run run = { .name = name, .loss = loss, .seed = seed };
+    uint64_t hs0 = now_us();
+    int agreed_m = handshake(fd, &dst, dstlen, &hdr, &run.hs_tries);
+    run.hs_us = now_us() - hs0;
     if (agreed_m < 0) {
         garbler_print("sender");
         close(file_fd);
@@ -693,6 +770,8 @@ int main(int argc, char **argv) {
     /* Step 4A: blasts start at 0, M, 2M, ... (blast.h); the last one may be
      * short. An empty file has no blasts but still gets a DISCONNECT. */
     uint32_t nblasts = (uint32_t)(((uint64_t)x.nrecs + x.m - 1) / x.m);
+    run.nblasts = nblasts;
+    uint64_t t0 = now_us();
     if (nblasts > 0) {
         /* Step 5A: the record buffer, and the reader thread that fills it. */
         if (recbuf_init(&x.rb, x.m, x.rec_size) < 0) {
@@ -708,7 +787,6 @@ int main(int argc, char **argv) {
         printf("sender: empty file; no blasts to send\n");
     }
 
-    uint64_t t0 = now_ms();
     /* 64-bit: m_st + M must not wrap near UINT32_MAX records. */
     for (uint64_t m_st = 0; m_st < x.nrecs; m_st += x.m) {
         uint32_t m_fin = blast_end((uint32_t)m_st, x.m, x.nrecs);
@@ -717,17 +795,18 @@ int main(int argc, char **argv) {
             goto out;
         }
     }
-    uint64_t ms = now_ms() - t0;
-
     /* Transfer time: end of the handshake to the last empty REC_MISS
      * (the DISCONNECT copies below are not counted). */
+    run.xfer_us = now_us() - t0;
+    run.ok = 1;
+    uint64_t ms = run.xfer_us / 1000;
     printf("sender: done: %llu bytes, %u records in %u blast(s), %llu resent in "
            "%llu round(s), %llu DATA packets, %llu ms",
            (unsigned long long)x.file_size, x.nrecs, nblasts,
            (unsigned long long)x.recs_resent, (unsigned long long)x.rounds,
            (unsigned long long)x.data_pkts, (unsigned long long)ms);
-    if (ms > 0)
-        printf(", %.2f MB/s", (double)x.file_size / 1e6 / ((double)ms / 1e3));
+    if (run.xfer_us > 0)
+        printf(", %.2f MB/s", mbps(x.file_size, run.xfer_us));
     printf("\n");
     if (x.fresh_pkts)
         printf("sender: first sends: %llu DATA packets carrying %u-%u records "
@@ -739,7 +818,12 @@ int main(int argc, char **argv) {
         rc = 1;
 
 out:
+    if (!run.ok)
+        run.xfer_us = now_us() - t0;   /* time until it failed */
     garbler_print("sender");
+    print_stats(&x, &run);
+    if (csv_path && write_csv(csv_path, &x, &run) < 0)
+        rc = 1;
     stop_reader(&x);
     recbuf_free(&x.rb);
     close(file_fd);

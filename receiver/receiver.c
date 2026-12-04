@@ -1,7 +1,7 @@
 /*
  * receiver.c — BLAST receiver. Owner: Kritan
  *
- * Usage: receiver [-v] [-m max_M] [-d out_dir] [-p loss] [-s seed] [-W write_us] <port>
+ * Usage: receiver [-v] [-m max_M] [-d out_dir] [-p loss] [-s seed] [-W write_us] [-c csv] <port>
  *   -m  largest blast this receiver accepts (default M_MAX); the agreed M
  *       is min(sender's proposed M, max_M)
  *   -d  directory to write the received file into (default ".")
@@ -10,6 +10,7 @@
  *   -v  print every missing range in each REC_MISS (default: the first few)
  *   -W  writer delay per disk write in microseconds (default 0); makes the
  *       writer thread slower than the network, to test the buffer filling up
+ *   -c  append one CSV line of statistics for this run to this file (Step 6K)
  *
  * Serves one transfer, then exits: 0 if every record of the file arrived
  * and was written to disk, 1 otherwise (Steps 4K, 5K). It exits after lingering LINGER_MS past the first
@@ -23,18 +24,19 @@
  *   3K   IS_BLAST_OVER -> REC_MISS ranges                        <- done
  *   4K   multi-blast, DISCONNECT + linger                        <- done
  *   5K   circular buffer + writer thread                         <- done
+ *   6K   statistics: counters printed at exit, -c CSV line      <- done
  *
  * Threads (Step 5K): the main thread does all the networking and puts each
  * new record into the record buffer B' (recbuf.h); a writer thread flushes
  * runs of consecutive records from B' to disk in file order. Only the main
  * thread ever sends or receives packets.
- *   6K   statistics + CSV
  */
 #include "blast.h"
 #include "garbler.h"
 #include "net.h"
 #include "packet.h"
 #include "recbuf.h"
+#include "stats.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -46,6 +48,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Step 2K: a blast arrives as a burst of back-to-back packets. If the
@@ -55,7 +58,7 @@
 #define RECV_BUF_BYTES (8 << 20)
 #define SEND_BUF_BYTES (1 << 20)
 
-/* One transfer in progress. Later steps add counters, etc. */
+/* One transfer in progress. */
 struct session {
     struct sockaddr_storage peer;
     socklen_t               peerlen;
@@ -69,6 +72,16 @@ struct session {
     uint64_t                recs_done; /* Step 4K: records of the blasts before bm's */
     uint64_t                recs_dup;  /* already had it (this or an earlier blast): not stored again */
     uint64_t                recs_bad;  /* record number past end of file */
+
+    /* Step 6K: counters and times (main thread only). */
+    uint64_t                recs_new;      /* records stored (first copy) */
+    uint64_t                data_pkts;     /* DATA packets received */
+    uint64_t                blast_overs;   /* IS_BLAST_OVER received */
+    uint64_t                rec_miss;      /* REC_MISS sent (empty or not) */
+    uint64_t                rec_miss_empty;/* of those, empty */
+    uint64_t                hdr_dups;      /* duplicate FILE_HDRs re-ACKed */
+    uint64_t                t_start_us;    /* first packet after the handshake (0 = not yet) */
+    uint64_t                t_done_us;     /* last missing record stored (0 = not yet) */
 
     /* Step 5K: the record buffer B' and the writer thread. Fields marked
      * (mu) are shared with the writer: hold mu to touch them. */
@@ -89,7 +102,7 @@ static void *writer_main(void *arg);
 
 static void usage(const char *prog) {
     fprintf(stderr, "usage: %s [-v] [-m max_M] [-d out_dir] [-p loss] [-s seed] "
-            "[-W write_us] <port>\n", prog);
+            "[-W write_us] [-c csv] <port>\n", prog);
     exit(1);
 }
 
@@ -417,6 +430,10 @@ static int handle_data(struct session *s, const struct data_pkt *d) {
     if (stored)
         pthread_cond_signal(&s->data_cv);
     pthread_mutex_unlock(&s->mu);
+    s->data_pkts++;
+    s->recs_new += (uint64_t)stored;
+    if (stored && !s->t_done_us && all_received(s))
+        s->t_done_us = now_us();   /* Step 6K: end of the transfer */
     return rc;
 }
 
@@ -445,6 +462,7 @@ static int verbose = 0;
 static int handle_blast_over(int fd, struct session *s, const struct packet *p) {
     uint32_t m_st = p->u.blast_over.m_st, m_fin = p->u.blast_over.m_fin;
 
+    s->blast_overs++;
     if (m_st >= s->nrecs || m_st != blast_start(m_st, s->agreed_m) ||
         m_fin != blast_end(m_st, s->agreed_m, s->nrecs)) {
         print_packet("ignoring bad", p);
@@ -483,7 +501,66 @@ static int handle_blast_over(int fd, struct session *s, const struct packet *p) 
         printf(" ... (-v shows all)");
     printf("\n");
 
+    s->rec_miss++;
+    if (rm->nranges == 0)
+        s->rec_miss_empty++;
     return send_pkt(fd, &miss, (const struct sockaddr *)&s->peer, s->peerlen) < 0 ? -1 : 0;
+}
+
+/* Step 6K: the CSV columns, in the order write_csv() prints them. */
+#define RECEIVER_CSV_HEADER \
+    "unix_time,file,file_bytes,rec_size,M,p,seed,write_us,records,data_pkts," \
+    "recs_new,recs_dup,recs_bad,blast_overs,rec_miss,rec_miss_empty,hdr_dups," \
+    "disconnects,pkts_sent,pkts_dropped,slot_waits,transfer_ms,throughput_MBps,complete"
+
+/* Step 6K: transfer time, from the first packet after the handshake to the
+ * last missing record; if the file never completed, until now. */
+static uint64_t transfer_us(const struct session *s) {
+    if (!s->t_start_us)
+        return 0;
+    uint64_t end = s->t_done_us ? s->t_done_us : now_us();
+    return end - s->t_start_us;
+}
+
+/* Step 6K: the counters, printed when the receiver exits. */
+static void print_stats(const struct session *s, uint64_t disconnects) {
+    struct garbler_stats g = garbler_stats();
+    uint64_t us = transfer_us(s);
+    printf("receiver: stats: %llu DATA packets, %llu new records, %llu duplicate, "
+           "%llu IS_BLAST_OVER, %llu REC_MISS sent (%llu empty), %llu duplicate "
+           "FILE_HDR, %llu DISCONNECT\n",
+           (unsigned long long)s->data_pkts, (unsigned long long)s->recs_new,
+           (unsigned long long)s->recs_dup, (unsigned long long)s->blast_overs,
+           (unsigned long long)s->rec_miss, (unsigned long long)s->rec_miss_empty,
+           (unsigned long long)s->hdr_dups, (unsigned long long)disconnects);
+    printf("receiver: stats: %llu packets sent (%llu dropped by garbler), "
+           "transfer %.1f ms%s, %.2f MB/s\n",
+           (unsigned long long)g.packets, (unsigned long long)g.dropped,
+           (double)us / 1e3, s->t_done_us ? "" : " (did not complete)",
+           s->t_done_us ? mbps(s->hdr.file_size, us) : 0.0);
+}
+
+/* Step 6K: append this run's line to the -c file. */
+static int write_csv(const char *path, const struct session *s, double loss,
+                     uint64_t seed, uint64_t disconnects, int complete) {
+    struct garbler_stats g = garbler_stats();
+    uint64_t us = transfer_us(s);
+    char qname[2 * MAX_FILENAME_LEN + 3];
+    return csv_append(path, RECEIVER_CSV_HEADER,
+        "%lld,%s,%llu,%u,%u,%.4f,%llu,%u,%u,%llu,"
+        "%llu,%llu,%llu,%llu,%llu,%llu,%llu,"
+        "%llu,%llu,%llu,%llu,%.3f,%.4f,%d",
+        (long long)time(NULL), csv_quote(s->hdr.filename, qname, sizeof qname),
+        (unsigned long long)s->hdr.file_size, s->hdr.rec_size, s->agreed_m, loss,
+        (unsigned long long)seed, s->write_delay_us, s->nrecs,
+        (unsigned long long)s->data_pkts,
+        (unsigned long long)s->recs_new, (unsigned long long)s->recs_dup,
+        (unsigned long long)s->recs_bad, (unsigned long long)s->blast_overs,
+        (unsigned long long)s->rec_miss, (unsigned long long)s->rec_miss_empty,
+        (unsigned long long)s->hdr_dups,
+        (unsigned long long)disconnects, (unsigned long long)g.packets,
+        (unsigned long long)g.dropped, (unsigned long long)s->space_waits,
+        (double)us / 1e3, complete ? mbps(s->hdr.file_size, us) : 0.0, complete);
 }
 
 int main(int argc, char **argv) {
@@ -492,10 +569,12 @@ int main(int argc, char **argv) {
     double loss = 0.0;
     uint64_t seed = garbler_default_seed();
     long write_us = 0;
+    const char *csv_path = NULL;
     int opt;
 
-    while ((opt = getopt(argc, argv, "vm:d:p:s:W:")) != -1) {
+    while ((opt = getopt(argc, argv, "vm:d:p:s:W:c:")) != -1) {
         switch (opt) {
+        case 'c': csv_path = optarg; break;
         case 'v': verbose = 1; break;
         case 'W': write_us = strtol(optarg, NULL, 10); break;
         case 'm': max_m = atoi(optarg); break;
@@ -630,6 +709,8 @@ int main(int argc, char **argv) {
                    s.agreed_m, s.hdr.proposed_m, max_m);
             if (send_file_hdr_ack(fd, &s) < 0)
                 return 1;
+            if (s.nrecs == 0)   /* empty file: nothing to wait for */
+                s.t_start_us = s.t_done_us = now_us();
             fflush(stdout);
             continue;
         }
@@ -642,12 +723,19 @@ int main(int argc, char **argv) {
             continue;
         }
 
+        /* Step 6K: the transfer starts with the first packet the sender sends
+         * after it got our FILE_HDR_ACK, as the sender's clock does, so a
+         * lost ACK (and the sender's 500 ms retry) is not counted. */
+        if (!s.t_start_us && p.type != PKT_FILE_HDR)
+            s.t_start_us = now_us();
+
         switch (p.type) {
         case PKT_FILE_HDR:
             /* Our ACK was lost (or delayed): answer again, but do not
              * recreate the file. */
             if (same_file_hdr(&s, &p, &from)) {
                 printf("receiver: duplicate FILE_HDR; re-sending FILE_HDR_ACK\n");
+                s.hdr_dups++;
                 if (send_file_hdr_ack(fd, &s) < 0)
                     return 1;
             } else {
@@ -705,6 +793,9 @@ done:
         printf("receiver: %s: %llu of %u records received, %u on disk\n",
                complete ? "file complete" : "file INCOMPLETE",
                (unsigned long long)(s.recs_done + s.bm.count), s.nrecs, s.flushed);
+        print_stats(&s, disconnects);
+        if (csv_path && write_csv(csv_path, &s, loss, seed, disconnects, complete) < 0)
+            rc = 1;
         end_session(&s);
     }
     garbler_print("receiver");
