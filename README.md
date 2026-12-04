@@ -15,14 +15,17 @@ common/
   net.h / net.c     UDP send/receive helpers, timeouts, socket buffers
   blast.h / blast.c record + blast arithmetic, per-blast bitmap (Phase 2)
   garbler.h / .c    packet-loss injection, seeded RNG (Step 3A-1)
+  recbuf.h / .c     record buffer B' shared by two threads (Phase 5)
 sender/sender.c     sender program   (Arsh)
 receiver/receiver.c receiver program (Kritan)
 tests/test_packet.c round-trip tests for every packet type
 tests/test_blast.c  unit tests for blast.c
 tests/test_garbler.c unit tests for the garbler
+tests/test_recbuf.c unit tests + a model of the receiver for the record buffer
 tests/e2e_single_blast.sh  sender -> receiver over loopback, compares md5
 tests/e2e_loss.sh   same, with the garbler dropping packets on both sides
 tests/e2e_full.sh   whole multi-blast files (10-15 MB), DISCONNECT and its fallback
+tests/e2e_async.sh  slow disk reader / writer (-D / -W) with loss: buffers B'
 ```
 
 ## Build and run
@@ -31,13 +34,14 @@ tests/e2e_full.sh   whole multi-blast files (10-15 MB), DISCONNECT and its fallb
 make            # builds bin/sender and bin/receiver
 make test       # unit tests + end-to-end test
 make unit       # unit tests only
-make e2e        # end-to-end transfers over 127.0.0.1: single blast, with loss, whole files
+make e2e        # end-to-end transfers over 127.0.0.1: single blast, loss, whole files, async
+make tsan       # the same programs built with ThreadSanitizer, e2e tests run on them
 make clean
 ```
 
 ```bash
-./bin/receiver [-v] [-m max_M] [-d out_dir] [-p loss] [-s seed] <port>
-./bin/sender [-g gap_us] [-p loss] [-s seed] <file> <host> <port> <rec_size> <M>
+./bin/receiver [-v] [-m max_M] [-d out_dir] [-p loss] [-s seed] [-W write_us] <port>
+./bin/sender [-g gap_us] [-D read_us] [-p loss] [-s seed] <file> <host> <port> <rec_size> <M>
 ```
 
 `-g` sets the gap between DATA packets in microseconds (default 50, `0` = no pacing).
@@ -67,3 +71,17 @@ it lingers 1 s to answer any late `IS_BLAST_OVER`, then exits. If every DISCONNE
 is lost, it exits after 10 s of silence instead. Its exit status is 0 only if every
 record of the file arrived; it prints `file complete` or `file INCOMPLETE` either way.
 The timing constants are in `common/net.h`.
+
+Both programs use two threads around a record buffer B' that holds two blasts (Phase 5,
+`common/recbuf.h`). In the sender, a disk-reader thread reads the file into B' and the
+main thread sends whatever records are ready, 1 to 16 per DATA packet; a record stays in
+B' until its blast's REC_MISS comes back empty, in case it has to be resent. In the
+receiver, the main thread puts each new record into B' and a writer thread writes runs of
+consecutive records to disk; the receiver reports `file complete` only once every record
+is on disk. Only the main threads send or receive packets.
+
+`-D` (sender) slows the disk reader by that many microseconds per record, so packets carry
+fewer than 16 records; the sender prints how many records its first-send packets carried.
+`-W` (receiver) slows the writer by that many microseconds per write, so the buffer fills
+and the main thread has to wait for free slots; the receiver prints how often it waited.
+Both default to 0 and exist for testing and for the report.

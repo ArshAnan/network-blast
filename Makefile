@@ -44,6 +44,7 @@ e2e: bin/sender bin/receiver
 	sh tests/e2e_single_blast.sh
 	sh tests/e2e_loss.sh
 	sh tests/e2e_full.sh
+	sh tests/e2e_async.sh
 
 # Phase 5: the same programs built with ThreadSanitizer (in bin/tsan/, so
 # they never mix with the normal objects), then the end-to-end tests run
@@ -60,6 +61,8 @@ bin/tsan/receiver: receiver/receiver.c $(COMMON_SRC) $(COMMON_HDR)
 	$(CC) $(TSAN_CFLAGS) -o $@ receiver/receiver.c $(COMMON_SRC) -pthread
 
 tsan: bin/tsan/sender bin/tsan/receiver
+	SENDER=./bin/tsan/sender RECEIVER=./bin/tsan/receiver \
+	TSAN_OPTIONS="halt_on_error=1 exitcode=66" sh tests/e2e_async.sh
 	SENDER=./bin/tsan/sender RECEIVER=./bin/tsan/receiver \
 	TSAN_OPTIONS="halt_on_error=1 exitcode=66" sh tests/e2e_loss.sh
 
