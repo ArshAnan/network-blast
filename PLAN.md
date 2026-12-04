@@ -142,6 +142,7 @@ Pilot (Linux, loopback, 12 MB, rec 1024, M 5000, 500 ms timeout, garbler on both
   10. **Team roles (required):** each student's distinct role, checked against the git history.
   11. **Appendix: source** (listing or attached zip, as the PDF asks).
   *Done when:* both of us have reviewed the final PDF.
+  *Status:* draft written; PDF in `report/` (also a live doc that exports to PDF). Waiting for both reviews before ticking.
 - [ ] **7.6 Wrap up the repo.**
   - Commit `run_experiments.sh`, `plot_results.py`, `results/` CSVs, log and PNGs (change the `.gitignore` line `results/*.csv` so the data is kept).
   - README: how to run the experiments and the plot, and the headline result.
