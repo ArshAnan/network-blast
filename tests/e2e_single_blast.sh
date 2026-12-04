@@ -10,8 +10,8 @@
 # Run with: make e2e   (or: sh tests/e2e_single_blast.sh)
 set -u
 
-SENDER=./bin/sender
-RECEIVER=./bin/receiver
+SENDER=${SENDER:-./bin/sender}        # make tsan overrides these
+RECEIVER=${RECEIVER:-./bin/receiver}
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/blast-e2e.XXXXXX")
 PORT=$(( 40000 + $$ % 20000 ))
 failures=0

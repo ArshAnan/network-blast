@@ -82,9 +82,9 @@ At the end of each phase, meet and test the sender and receiver together. Tag th
 
 ## Phase 5: Async buffers B′ (Tue Dec 2 – Wed Dec 3)
 
-- [ ] **5A (Arsh)**: The sender gets a circular buffer of M slots. A disk-reader pthread fills it, and the network thread packs however many records are ready (1–16). Use a mutex plus condition variables. ⚠️ Don't free a slot until its blast gets an empty `REC_MISS`, because a retransmission may still need that record.
+- [x] **5A (Arsh)**: The sender gets a circular buffer of M slots. A disk-reader pthread fills it, and the network thread packs however many records are ready (1–16). Use a mutex plus condition variables. ⚠️ Don't free a slot until its blast gets an empty `REC_MISS`, because a retransmission may still need that record.
   *Done when:* md5 still matches at 20% loss.
-- [ ] **5K (Kritan)**: The receiver gets a circular buffer. The network thread places records by number, and a writer thread flushes contiguous records to disk with `pwrite`.
+- [x] **5K (Kritan)**: The receiver gets a circular buffer. The network thread places records by number, and a writer thread flushes contiguous records to disk with `pwrite`.
   *Done when:* md5 still matches at 20% loss.
 
 ## Phase 6: Statistics (Wed Dec 3)

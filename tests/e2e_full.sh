@@ -14,8 +14,8 @@
 # Run with: make e2e   (or: sh tests/e2e_full.sh)
 set -u
 
-SENDER=./bin/sender
-RECEIVER=./bin/receiver
+SENDER=${SENDER:-./bin/sender}        # make tsan overrides these
+RECEIVER=${RECEIVER:-./bin/receiver}
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/blast-full.XXXXXX")
 PORT=$(( 40000 + ($$ + 15013) % 20000 ))
 RECV_WAIT_S=15     # longer than the receiver's 10 s idle timeout (net.h)
