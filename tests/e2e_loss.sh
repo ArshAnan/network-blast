@@ -11,8 +11,8 @@
 # Run with: make e2e   (or: sh tests/e2e_loss.sh)
 set -u
 
-SENDER=./bin/sender
-RECEIVER=./bin/receiver
+SENDER=${SENDER:-./bin/sender}        # make tsan overrides these
+RECEIVER=${RECEIVER:-./bin/receiver}
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/blast-loss.XXXXXX")
 PORT=$(( 40000 + ($$ + 7919) % 20000 ))
 failures=0
