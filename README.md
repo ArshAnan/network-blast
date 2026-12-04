@@ -16,6 +16,7 @@ common/
   blast.h / blast.c record + blast arithmetic, per-blast bitmap (Phase 2)
   garbler.h / .c    packet-loss injection, seeded RNG (Step 3A-1)
   recbuf.h / .c     record buffer B' shared by two threads (Phase 5)
+  stats.h / .c      CSV line per run (Phase 6)
 sender/sender.c     sender program   (Arsh)
 receiver/receiver.c receiver program (Kritan)
 tests/test_packet.c round-trip tests for every packet type
@@ -40,8 +41,8 @@ make clean
 ```
 
 ```bash
-./bin/receiver [-v] [-m max_M] [-d out_dir] [-p loss] [-s seed] [-W write_us] <port>
-./bin/sender [-g gap_us] [-D read_us] [-p loss] [-s seed] <file> <host> <port> <rec_size> <M>
+./bin/receiver [-v] [-m max_M] [-d out_dir] [-p loss] [-s seed] [-W write_us] [-c csv] <port>
+./bin/sender [-g gap_us] [-D read_us] [-p loss] [-s seed] [-c csv] <file> <host> <port> <rec_size> <M>
 ```
 
 `-g` sets the gap between DATA packets in microseconds (default 50, `0` = no pacing).
@@ -85,3 +86,38 @@ fewer than 16 records; the sender prints how many records its first-send packets
 `-W` (receiver) slows the writer by that many microseconds per write, so the buffer fills
 and the main thread has to wait for free slots; the receiver prints how often it waited.
 Both default to 0 and exist for testing and for the report.
+
+## Statistics (Phase 6)
+
+Both programs print two `stats:` lines when they exit. With `-c <file>`, each also appends
+one CSV line for the run to that file, writing a header line first if the file is new or
+empty. The two programs write different columns, so give them different files:
+
+```bash
+./bin/receiver -p 0.05 -c results.csv 9000
+./bin/sender -p 0.05 -c sender_results.csv big.bin 127.0.0.1 9000 1024 5000
+```
+
+Sender (`sender_results.csv`): packets sent and dropped by the garbler, DATA packets,
+IS_BLAST_OVER sent and how many were re-sent after a timeout, REC_MISS received,
+DISCONNECT copies, records retransmitted, retransmission rounds, handshake tries and time,
+transfer time, throughput, and `ok` (1 if every blast was confirmed).
+
+Receiver (`results.csv`): DATA packets received, new / duplicate / bad records,
+IS_BLAST_OVER received, REC_MISS sent (and how many were empty), duplicate FILE_HDRs,
+DISCONNECT copies, packets sent and dropped by its garbler, how often it waited for a free
+slot, transfer time, throughput, and `complete` (the exit status as 1/0). Its `p` is its
+own garbler's; the receiver cannot see the sender's.
+
+Throughput is file bytes / transfer time, in MB/s (10^6 bytes per second). The two
+programs time the transfer slightly differently:
+
+- **Sender:** from the end of the handshake to the last empty REC_MISS. This is the
+  end-to-end time and the one to plot.
+- **Receiver:** from the first packet after the handshake to the moment the last missing
+  record arrives. It does not include the final IS_BLAST_OVER / REC_MISS exchange, so if
+  that empty REC_MISS is dropped, the sender waits for the 500 ms retry and the receiver's
+  time stays short.
+
+Neither includes the handshake, so a lost FILE_HDR or FILE_HDR_ACK does not change the
+throughput (the sender records it separately as `handshake_ms`).

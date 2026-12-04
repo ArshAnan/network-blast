@@ -3,9 +3,9 @@ CFLAGS  ?= -std=c11 -Wall -Wextra -O2 -g
 CFLAGS  += -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -Icommon
 LDFLAGS += -pthread
 
-COMMON_SRC = common/packet.c common/pkt_setup_data.c common/pkt_control.c common/net.c common/blast.c common/garbler.c common/recbuf.c
+COMMON_SRC = common/packet.c common/pkt_setup_data.c common/pkt_control.c common/net.c common/blast.c common/garbler.c common/recbuf.c common/stats.c
 COMMON_OBJ = $(COMMON_SRC:.c=.o)
-COMMON_HDR = common/packet.h common/net.h common/blast.h common/garbler.h common/recbuf.h
+COMMON_HDR = common/packet.h common/net.h common/blast.h common/garbler.h common/recbuf.h common/stats.h
 
 .PHONY: all clean test unit e2e tsan
 

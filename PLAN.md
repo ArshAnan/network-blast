@@ -89,9 +89,9 @@ At the end of each phase, meet and test the sender and receiver together. Tag th
 
 ## Phase 6: Statistics (Wed Dec 3)
 
-- [ ] **6A (Arsh)**: Sender counters for packets sent, packets dropped by the garbler, records retransmitted and elapsed time.
+- [x] **6A (Arsh)**: Sender counters for packets sent, packets dropped by the garbler, records retransmitted and elapsed time.
   *Done when:* the counters print when the sender exits.
-- [ ] **6K (Kritan)**: Receiver counters, plus one CSV line per run with file size, record size, M, p, the counters, elapsed time and throughput (`file bytes / transfer time`).
+- [x] **6K (Kritan)**: Receiver counters, plus one CSV line per run with file size, record size, M, p, the counters, elapsed time and throughput (`file bytes / transfer time`).
   *Done when:* `results.csv` gains one line per run.
 
 ## Phase 7: Experiments + report (Thu Dec 4 – Sat Dec 6)
