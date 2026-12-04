@@ -4,8 +4,9 @@
 # For each case, starts a receiver and sends one file that fits in a single
 # blast, with the garbler dropping packets on BOTH sides (DATA and
 # IS_BLAST_OVER from the sender, FILE_HDR_ACK and REC_MISS from the
-# receiver). Checks that the sender finishes (exit 0, blast complete) and
-# that the output file is byte-for-byte equal to the input.
+# receiver). Checks that the sender finishes (exit 0, blast complete), that
+# the receiver exits 0 on its own (Step 4K), and that the output file is
+# byte-for-byte equal to the input.
 #
 # Run with: make e2e   (or: sh tests/e2e_loss.sh)
 set -u
@@ -29,6 +30,24 @@ checksum() {
     else md5 -q "$1"; fi
 }
 
+# wait_receiver: wait up to RECV_WAIT_S for the receiver to exit by itself
+# (Step 4K: it exits after DISCONNECT). Sets rrc to its exit status, or 124
+# if it had to be killed.
+RECV_WAIT_S=15     # longer than the receiver's 10 s idle timeout (net.h)
+wait_receiver() {
+    i=0
+    while kill -0 "$RPID" 2>/dev/null && [ "$i" -lt $((RECV_WAIT_S * 10)) ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if kill -0 "$RPID" 2>/dev/null; then
+        kill "$RPID" 2>/dev/null; wait "$RPID" 2>/dev/null; rrc=124
+    else
+        wait "$RPID"; rrc=$?
+    fi
+    RPID=
+}
+
 # run_case <name> <file size in bytes> <rec_size> <M> <loss p> <seed>
 run_case() {
     name=$1 size=$2 rec=$3 m=$4 p=$5 seed=$6
@@ -42,10 +61,11 @@ run_case() {
     RPID=$!
     "$SENDER" -p "$p" -s "$seed" "$in" 127.0.0.1 "$PORT" "$rec" "$m" > "$TMP/$name.send.log" 2>&1
     src=$?
-    kill "$RPID" 2>/dev/null; wait "$RPID" 2>/dev/null; RPID=
+    wait_receiver
 
     ok=1
     [ "$src" -eq 0 ] || ok=0
+    [ "$rrc" -eq 0 ] || ok=0
     grep -q "complete after" "$TMP/$name.send.log" || ok=0
     [ -f "$out" ] && [ "$(checksum "$in")" = "$(checksum "$out")" ] || ok=0
     rounds=$(sed -n 's/.*complete after \([0-9]*\) retransmission.*/\1/p' "$TMP/$name.send.log")
@@ -54,7 +74,7 @@ run_case() {
     if [ "$ok" -eq 1 ]; then
         echo "PASS  $name ($size bytes, rec $rec, M $m, p $p, seed $seed: sender dropped ${dropped:-?} packets, ${rounds:-?} round(s))"
     else
-        echo "FAIL  $name ($size bytes, rec $rec, M $m, p $p, seed $seed; sender exit $src)"
+        echo "FAIL  $name ($size bytes, rec $rec, M $m, p $p, seed $seed; sender exit $src, receiver exit $rrc)"
         echo "----- sender log";   cat "$TMP/$name.send.log"
         echo "----- receiver log"; cat "$TMP/$name.recv.log"
         failures=$((failures + 1))

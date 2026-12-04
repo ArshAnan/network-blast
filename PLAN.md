@@ -73,9 +73,9 @@ At the end of each phase, meet and test the sender and receiver together. Tag th
 
 ## Phase 4: Full file + teardown (Sun Nov 30 – Mon Dec 1)
 
-- [ ] **4A (Arsh)**: The sender loops blast after blast until the whole file is sent. Then it sends `DISCONNECT`, a few copies in case one is dropped.
+- [x] **4A (Arsh)**: The sender loops blast after blast until the whole file is sent. Then it sends `DISCONNECT`, a few copies in case one is dropped.
   *Done when:* the sender exits cleanly.
-- [ ] **4K (Kritan)**: The receiver handles multiple blasts, resetting the bitmap for each blast (keyed on `M_st`). On `DISCONNECT`, it lingers for about 2× the timeout, re-answering any `IS_BLAST_OVER`, then exits. It also exits on an idle timeout if `DISCONNECT` never arrives.
+- [x] **4K (Kritan)**: The receiver handles multiple blasts, resetting the bitmap for each blast (keyed on `M_st`). On `DISCONNECT`, it lingers for about 2× the timeout, re-answering any `IS_BLAST_OVER`, then exits. It also exits on an idle timeout if `DISCONNECT` never arrives.
   *Done when:* a 10–15 MB file has a matching md5 at p = 0%, 5% and 20%.
 
 🏁 **Tag `v1.0-working`: the protocol works end to end.**
