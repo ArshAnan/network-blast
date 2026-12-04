@@ -1,8 +1,10 @@
 /*
  * sender.c — BLAST sender. Owner: Arsh
  *
- * Usage: sender [-g gap_us] [-p loss] [-s seed] <file> <host> <port> <rec_size> <M>
+ * Usage: sender [-g gap_us] [-D read_us] [-p loss] [-s seed] <file> <host> <port> <rec_size> <M>
  *   -g  microseconds between DATA packets (default DEFAULT_GAP_US, 0 = no pacing)
+ *   -D  disk-reader delay per record in microseconds (default 0); makes the
+ *       reader slower than the network, so packets carry fewer than 16 records
  *   -p  garbler: drop each outgoing packet with this probability (default 0)
  *   -s  garbler seed (default: different every run, and printed)
  *
@@ -13,17 +15,25 @@
  *   3A-1 garbler (-p, -s)                                          <- done
  *   3A-2 REC_MISS handling, retransmission                         <- done
  *   4A   multi-blast loop + DISCONNECT                             <- done
- *   5A   circular buffer + disk-reader thread
+ *   5A   circular buffer + disk-reader thread                      <- done
+ *
+ * Threads (Step 5A): a disk-reader thread fills the record buffer B'
+ * (recbuf.h) in file order; the main thread does all the networking and
+ * sends whatever records are ready, 1-16 per DATA packet. Only the main
+ * thread ever sends or receives packets (the garbler and seq are not
+ * thread-safe).
  *   6A   statistics
  */
 #include "blast.h"
 #include "garbler.h"
 #include "net.h"
 #include "packet.h"
+#include "recbuf.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +64,10 @@
  * sleep overshoot does not lower the rate. Override with -g. */
 #define DEFAULT_GAP_US        50
 
+/* Step 5A: records the disk reader reads per pread() (1 when -D is set,
+ * so the delay is per record and records trickle out one at a time). */
+#define READ_CHUNK_RECS       64
+
 /* Everything about the transfer once the handshake is done. */
 struct xfer {
     int                     fd;          /* UDP socket */
@@ -65,15 +79,33 @@ struct xfer {
     uint16_t                m;           /* agreed M */
     uint32_t                nrecs;       /* records in the file */
     uint32_t                seq;         /* next packet seq */
-    uint8_t                *blast_buf;   /* one blast of records: m * rec_size */
     uint64_t                data_pkts;   /* DATA packets sent */
     unsigned                gap_us;      /* pacing between DATA packets */
     uint64_t                recs_resent; /* Step 3A-2: records sent again */
     uint64_t                rounds;      /* Step 3A-2: retransmission rounds */
+
+    /* Step 5A: the record buffer B' and the disk-reader thread. Fields
+     * marked (mu) are shared with the reader: hold mu to touch them. */
+    struct recbuf           rb;          /* 2 blasts of records */
+    pthread_t               reader;
+    int                     reader_running;
+    pthread_mutex_t         mu;
+    pthread_cond_t          ready_cv;    /* reader -> main: more records read */
+    pthread_cond_t          space_cv;    /* main -> reader: a blast released, or stop */
+    uint32_t                read_upto;   /* (mu) records [0, read_upto) are in rb */
+    uint32_t                free_upto;   /* (mu) records [0, free_upto) released */
+    int                     stop;        /* (mu) main -> reader: quit */
+    int                     read_err;    /* (mu) reader -> main: read failed */
+    unsigned                read_delay_us;  /* -D: reader's delay per record */
+
+    /* Step 5A: records per DATA packet on a blast's first send (main only). */
+    uint64_t                fresh_pkts;
+    uint64_t                fresh_recs;
+    uint32_t                fresh_min, fresh_max;
 };
 
 static void usage(const char *prog) {
-    fprintf(stderr, "usage: %s [-g gap_us] [-p loss] [-s seed] "
+    fprintf(stderr, "usage: %s [-g gap_us] [-D read_us] [-p loss] [-s seed] "
             "<file> <host> <port> <rec_size> <M>\n", prog);
     exit(1);
 }
@@ -173,17 +205,20 @@ static int handshake(int fd, const struct sockaddr_storage *dst, socklen_t dstle
 }
 
 /*
- * Step 2A: read records [m_st, m_fin] into x->blast_buf. A partial last
- * record is padded with zeros so every record on the wire is rec_size bytes.
+ * Step 2A/5A: read records [st, st + n) from the file into their slots in
+ * the record buffer (they must be contiguous there: see recbuf_contig()).
+ * A partial last record is padded with zeros so every record on the wire
+ * is rec_size bytes. Called by the reader thread only.
  */
-static int read_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin) {
-    size_t want = (size_t)(m_fin - m_st + 1) * x->rec_size;
-    uint64_t off = (uint64_t)m_st * x->rec_size;
+static int read_records(struct xfer *x, uint32_t st, uint32_t n) {
+    uint8_t *dst = recbuf_ptr(&x->rb, st);
+    size_t want = (size_t)n * x->rec_size;
+    uint64_t off = (uint64_t)st * x->rec_size;
     size_t avail = x->file_size - off < want ? (size_t)(x->file_size - off) : want;
 
     size_t got = 0;
     while (got < avail) {
-        ssize_t r = pread(x->file_fd, x->blast_buf + got, avail - got, (off_t)(off + got));
+        ssize_t r = pread(x->file_fd, dst + got, avail - got, (off_t)(off + got));
         if (r < 0 && errno == EINTR)
             continue;
         if (r <= 0) {
@@ -195,8 +230,93 @@ static int read_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin) {
         }
         got += (size_t)r;
     }
-    memset(x->blast_buf + avail, 0, want - avail);
+    memset(dst + avail, 0, want - avail);
     return 0;
+}
+
+/*
+ * Step 5A: the disk-reader thread. Reads the file in order into the record
+ * buffer and publishes read_upto after each chunk. Record r may only go
+ * into its slot once the record nslots before it has been released, i.e.
+ * once r < free_upto + nslots: a record stays in the buffer until its
+ * blast's REC_MISS comes back empty, because a retransmission may need it.
+ * With two blasts of slots, the reader fills blast k+1 while blast k is
+ * still being retransmitted.
+ */
+static void *reader_main(void *arg) {
+    struct xfer *x = arg;
+    uint32_t r = 0;
+    while (r < x->nrecs) {
+        pthread_mutex_lock(&x->mu);
+        while (!x->stop && (uint64_t)r >= (uint64_t)x->free_upto + x->rb.nslots)
+            pthread_cond_wait(&x->space_cv, &x->mu);
+        int stop = x->stop;
+        uint64_t limit = (uint64_t)x->free_upto + x->rb.nslots;   /* 64-bit: no wrap */
+        pthread_mutex_unlock(&x->mu);
+        if (stop)
+            break;
+
+        uint64_t n = x->read_delay_us ? 1 : READ_CHUNK_RECS;
+        if (n > limit - r)
+            n = limit - r;
+        if (n > x->nrecs - r)
+            n = x->nrecs - r;
+        n = recbuf_contig(&x->rb, r, (uint32_t)n);
+
+        if (read_records(x, r, (uint32_t)n) < 0) {
+            pthread_mutex_lock(&x->mu);
+            x->read_err = 1;
+            pthread_cond_signal(&x->ready_cv);
+            pthread_mutex_unlock(&x->mu);
+            return NULL;
+        }
+        if (x->read_delay_us) {
+            uint64_t d = (uint64_t)x->read_delay_us * n;
+            nanosleep(&(struct timespec){(time_t)(d / 1000000), (long)(d % 1000000) * 1000}, NULL);
+        }
+
+        r += (uint32_t)n;
+        pthread_mutex_lock(&x->mu);
+        x->read_upto = r;
+        pthread_cond_signal(&x->ready_cv);
+        pthread_mutex_unlock(&x->mu);
+    }
+    return NULL;
+}
+
+/* Step 5A: start / stop the reader thread. */
+static int start_reader(struct xfer *x) {
+    if (pthread_mutex_init(&x->mu, NULL) || pthread_cond_init(&x->ready_cv, NULL) ||
+        pthread_cond_init(&x->space_cv, NULL)) {
+        fprintf(stderr, "sender: cannot create mutex/condition variables\n");
+        return -1;
+    }
+    int err = pthread_create(&x->reader, NULL, reader_main, x);
+    if (err) {
+        fprintf(stderr, "sender: pthread_create: %s\n", strerror(err));
+        return -1;
+    }
+    x->reader_running = 1;
+    return 0;
+}
+
+static void stop_reader(struct xfer *x) {
+    if (!x->reader_running)
+        return;
+    pthread_mutex_lock(&x->mu);
+    x->stop = 1;
+    pthread_cond_broadcast(&x->space_cv);
+    pthread_mutex_unlock(&x->mu);
+    pthread_join(x->reader, NULL);
+    x->reader_running = 0;
+}
+
+/* Step 5A: blast [m_st, m_fin] got an empty REC_MISS: its slots are free. */
+static void release_blast(struct xfer *x, uint32_t m_fin) {
+    pthread_mutex_lock(&x->mu);
+    x->free_upto = m_fin + 1;
+    pthread_cond_signal(&x->space_cv);
+    pthread_mutex_unlock(&x->mu);
 }
 
 /* Sleep until the monotonic clock reaches t_us (returns at once if past).
@@ -214,19 +334,18 @@ static void sleep_until_us(uint64_t t_us) {
 }
 
 /*
- * Step 2A/3A-2: send the records in ranges[0..n-1] (all inside the blast
- * starting at m_st, whose records are in blast_buf) as DATA packets, one
+ * Step 3A-2: resend the records in ranges[0..n-1] (all inside one blast,
+ * whose records are all in the record buffer by now) as DATA packets, one
  * every x->gap_us microseconds.
  *
  * Each packet carries up to MAX_RECS_PER_PKT records. Records are taken in
  * order, and each run of consecutive records in a packet is one segment, so
- * the first send of a blast (one range) gives one-segment packets of 16
- * records, and a retransmission of scattered gaps packs several short
- * segments into one packet (16 records means at most 16 segments).
- * The ranges must be sorted and non-overlapping, as REC_MISS guarantees.
+ * a retransmission of scattered gaps packs several short segments into one
+ * packet (16 records means at most 16 segments). The ranges must be sorted
+ * and non-overlapping, as REC_MISS guarantees. A blast is one contiguous
+ * block of the buffer (recbuf.h), so each segment is too.
  */
-static int send_ranges(struct xfer *x, uint32_t m_st,
-                       const struct rec_range *ranges, uint32_t n) {
+static int send_ranges(struct xfer *x, const struct rec_range *ranges, uint32_t n) {
     static uint8_t stage[MAX_RECS_PER_PKT * MAX_REC_SIZE];   /* one packet's records */
     struct packet p;
     memset(&p, 0, sizeof p);
@@ -243,7 +362,7 @@ static int send_ranges(struct xfer *x, uint32_t m_st,
         for (int i = 0; i < p.u.data.nseg; i++) {
             const struct rec_range *sg = &p.u.data.seg[i];
             size_t len = ((size_t)sg->end_rec - sg->st_rec + 1) * x->rec_size;
-            memcpy(dst, x->blast_buf + (size_t)(sg->st_rec - m_st) * x->rec_size, len);
+            memcpy(dst, recbuf_ptr(&x->rb, sg->st_rec), len);
             dst += len;
         }
         if (x->gap_us) {
@@ -254,6 +373,67 @@ static int send_ranges(struct xfer *x, uint32_t m_st,
         if (send_pkt(x->fd, &p, (const struct sockaddr *)&x->dst, x->dstlen) < 0)
             return -1;
         x->data_pkts++;
+    }
+    return 0;
+}
+
+/*
+ * Step 2A/5A: first send of blast [m_st, m_fin]. On the pacing schedule,
+ * each DATA packet takes the records the reader has made ready but not yet
+ * sent: up to MAX_RECS_PER_PKT, but as few as 1 if that is all the reader
+ * has (the PDF's Figure 2). Waits only when no record is ready. The ready
+ * records are consecutive, so each packet is one segment.
+ */
+static int send_fresh(struct xfer *x, uint32_t m_st, uint32_t m_fin) {
+    static uint8_t stage[MAX_RECS_PER_PKT * MAX_REC_SIZE];
+    struct packet p;
+    memset(&p, 0, sizeof p);
+    p.type = PKT_DATA;
+    p.u.data.rec_size = x->rec_size;
+    p.u.data.records = stage;
+    p.u.data.nseg = 1;
+
+    uint64_t next = now_us();
+    for (uint64_t r = m_st; r <= m_fin;) {
+        if (x->gap_us) {
+            sleep_until_us(next);
+            next += x->gap_us;
+        }
+
+        pthread_mutex_lock(&x->mu);
+        int waited = 0;
+        while (!x->read_err && x->read_upto <= r) {
+            pthread_cond_wait(&x->ready_cv, &x->mu);
+            waited = 1;
+        }
+        int err = x->read_err;
+        uint64_t avail = x->read_upto > r ? x->read_upto - r : 0;
+        pthread_mutex_unlock(&x->mu);
+        if (err)
+            return -1;
+        /* After waiting on the reader, do not burst to catch up with the
+         * schedule: that could overflow the receiver's socket buffer. */
+        if (waited && next < now_us())
+            next = now_us();
+
+        uint32_t k = MAX_RECS_PER_PKT;
+        if (avail < k)
+            k = (uint32_t)avail;
+        if (m_fin - r + 1 < k)
+            k = (uint32_t)(m_fin - r + 1);
+        p.u.data.seg[0] = (struct rec_range){(uint32_t)r, (uint32_t)(r + k - 1)};
+        memcpy(stage, recbuf_ptr(&x->rb, (uint32_t)r), (size_t)k * x->rec_size);
+        p.seq = x->seq++;
+        if (send_pkt(x->fd, &p, (const struct sockaddr *)&x->dst, x->dstlen) < 0)
+            return -1;
+        x->data_pkts++;
+        x->fresh_pkts++;
+        x->fresh_recs += k;
+        if (x->fresh_pkts == 1 || k < x->fresh_min)
+            x->fresh_min = k;
+        if (k > x->fresh_max)
+            x->fresh_max = k;
+        r += k;
     }
     return 0;
 }
@@ -325,29 +505,30 @@ static int end_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin,
 
 /*
  * Step 3A-2: send blast [m_st, m_fin] until the receiver has all of it.
- * Round 0 sends every record; each later round resends only the ranges the
- * last REC_MISS listed, then asks again with IS_BLAST_OVER, until a
- * REC_MISS comes back empty. Returns 0, or -1 on error / give-up.
+ * Round 0 sends every record as the reader makes it ready (send_fresh);
+ * each later round resends only the ranges the last REC_MISS listed, then
+ * asks again with IS_BLAST_OVER, until a REC_MISS comes back empty. Then
+ * the blast's slots are released to the reader (Step 5A).
+ * Returns 0, or -1 on error / give-up.
  */
 static int run_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin) {
     static struct rec_miss miss;   /* big: keep off the stack */
     static struct rec_range todo[MAX_MISS_RANGES];
-    uint32_t ntodo = 1;
-    todo[0] = (struct rec_range){m_st, m_fin};
+    uint32_t ntodo = 0;
 
-    if (read_blast(x, m_st, m_fin) < 0)
-        return -1;
     for (uint32_t round = 0;; round++) {
-        if (send_ranges(x, m_st, todo, ntodo) < 0 || end_blast(x, m_st, m_fin, &miss) < 0)
+        int r = round == 0 ? send_fresh(x, m_st, m_fin) : send_ranges(x, todo, ntodo);
+        if (r < 0 || end_blast(x, m_st, m_fin, &miss) < 0)
             return -1;
         if (miss.nranges == 0) {
             printf("sender: REC_MISS empty: blast (%u, %u) complete after %u "
                    "retransmission round(s)\n", m_st, m_fin, round);
+            release_blast(x, m_fin);
             return 0;
         }
 
         /* de_rec_miss() already checked the ranges are sorted, disjoint and
-         * inside [m_st, m_fin], so they are safe to resend from blast_buf. */
+         * inside [m_st, m_fin], so they are safe to resend from the buffer. */
         uint64_t count = 0;
         for (uint16_t i = 0; i < miss.nranges; i++) {
             todo[i] = miss.ranges[i];
@@ -387,12 +568,14 @@ static int send_disconnect(struct xfer *x) {
 
 int main(int argc, char **argv) {
     long gap_us = DEFAULT_GAP_US;
+    long read_us = 0;
     double loss = 0.0;
     uint64_t seed = garbler_default_seed();
     int opt;
-    while ((opt = getopt(argc, argv, "g:p:s:")) != -1) {
+    while ((opt = getopt(argc, argv, "g:D:p:s:")) != -1) {
         switch (opt) {
         case 'g': gap_us = strtol(optarg, NULL, 10); break;
+        case 'D': read_us = strtol(optarg, NULL, 10); break;
         case 'p':
             if (garbler_parse_prob(optarg, &loss) < 0) {
                 fprintf(stderr, "-p must be a probability in [0, 1)\n");
@@ -412,6 +595,10 @@ int main(int argc, char **argv) {
         usage(argv[0]);
     if (gap_us < 0 || gap_us > 1000000) {
         fprintf(stderr, "gap_us must be in [0, 1000000]\n");
+        return 1;
+    }
+    if (read_us < 0 || read_us > 1000000) {
+        fprintf(stderr, "read_us must be in [0, 1000000]\n");
         return 1;
     }
 
@@ -463,7 +650,7 @@ int main(int argc, char **argv) {
     printf("sender: garbler p=%.3f seed=%llu\n", loss, (unsigned long long)seed);
 
     struct sockaddr_storage dst;
-    socklen_t dstlen;
+    socklen_t dstlen = 0;
     int fd = udp_socket_for(host, port, &dst, &dstlen);
     if (fd < 0)
         return 1;
@@ -499,7 +686,7 @@ int main(int argc, char **argv) {
         .fd = fd, .dst = dst, .dstlen = dstlen, .file_fd = file_fd,
         .file_size = (uint64_t)st.st_size, .rec_size = (uint16_t)rec_size,
         .m = (uint16_t)agreed_m, .nrecs = (uint32_t)nrecs, .seq = hdr.seq + 1,
-        .gap_us = (unsigned)gap_us,
+        .gap_us = (unsigned)gap_us, .read_delay_us = (unsigned)read_us,
     };
     int rc = 0;
 
@@ -507,9 +694,13 @@ int main(int argc, char **argv) {
      * short. An empty file has no blasts but still gets a DISCONNECT. */
     uint32_t nblasts = (uint32_t)(((uint64_t)x.nrecs + x.m - 1) / x.m);
     if (nblasts > 0) {
-        x.blast_buf = malloc((size_t)x.m * x.rec_size);
-        if (!x.blast_buf) {
-            perror("sender: malloc");
+        /* Step 5A: the record buffer, and the reader thread that fills it. */
+        if (recbuf_init(&x.rb, x.m, x.rec_size) < 0) {
+            perror("sender: record buffer");
+            rc = 1;
+            goto out;
+        }
+        if (start_reader(&x) < 0) {
             rc = 1;
             goto out;
         }
@@ -538,13 +729,19 @@ int main(int argc, char **argv) {
     if (ms > 0)
         printf(", %.2f MB/s", (double)x.file_size / 1e6 / ((double)ms / 1e3));
     printf("\n");
+    if (x.fresh_pkts)
+        printf("sender: first sends: %llu DATA packets carrying %u-%u records "
+               "(avg %.1f)%s\n", (unsigned long long)x.fresh_pkts, x.fresh_min,
+               x.fresh_max, (double)x.fresh_recs / (double)x.fresh_pkts,
+               x.read_delay_us ? " [reader slowed by -D]" : "");
 
     if (send_disconnect(&x) < 0)
         rc = 1;
 
 out:
     garbler_print("sender");
-    free(x.blast_buf);
+    stop_reader(&x);
+    recbuf_free(&x.rb);
     close(file_fd);
     close(fd);
     return rc;
