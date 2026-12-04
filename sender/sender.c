@@ -595,7 +595,9 @@ struct run {
     int         hs_tries;
     uint64_t    hs_us;           /* first FILE_HDR to FILE_HDR_ACK */
     uint64_t    xfer_us;         /* end of handshake to last empty REC_MISS */
-    int         ok;              /* every blast confirmed complete */
+    int         ok;              /* every blast confirmed complete; if not,
+                                    throughput is reported as 0, like the
+                                    receiver does for an incomplete file */
 };
 
 /* Step 6A: the counters, printed when the sender exits. */
@@ -612,7 +614,7 @@ static void print_stats(const struct xfer *x, const struct run *r) {
            "handshake %d tr%s / %.1f ms, transfer %.1f ms, %.2f MB/s%s\n",
            (unsigned long long)x->recs_resent, x->nrecs, (unsigned long long)x->rounds,
            r->hs_tries, r->hs_tries == 1 ? "y" : "ies", (double)r->hs_us / 1e3,
-           (double)r->xfer_us / 1e3, mbps(x->file_size, r->xfer_us),
+           (double)r->xfer_us / 1e3, r->ok ? mbps(x->file_size, r->xfer_us) : 0.0,
            r->ok ? "" : " [FAILED]");
 }
 
@@ -633,7 +635,7 @@ static int write_csv(const char *path, const struct xfer *x, const struct run *r
         (unsigned long long)x->bo_timeouts, (unsigned long long)x->rec_miss,
         (unsigned long long)x->disconnects, (unsigned long long)x->recs_resent,
         (unsigned long long)x->rounds, r->hs_tries, (double)r->hs_us / 1e3,
-        (double)r->xfer_us / 1e3, mbps(x->file_size, r->xfer_us), r->ok);
+        (double)r->xfer_us / 1e3, r->ok ? mbps(x->file_size, r->xfer_us) : 0.0, r->ok);
 }
 
 int main(int argc, char **argv) {
