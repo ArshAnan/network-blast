@@ -12,7 +12,7 @@
  *   2A   one blast of DATA + IS_BLAST_OVER                         <- done
  *   3A-1 garbler (-p, -s)                                          <- done
  *   3A-2 REC_MISS handling, retransmission                         <- done
- *   4A   multi-blast loop + DISCONNECT
+ *   4A   multi-blast loop + DISCONNECT                             <- done
  *   5A   circular buffer + disk-reader thread
  *   6A   statistics
  */
@@ -364,6 +364,27 @@ static int run_blast(struct xfer *x, uint32_t m_st, uint32_t m_fin) {
     }
 }
 
+/*
+ * Step 4A: tell the receiver the transfer is over. DISCONNECT has no ACK,
+ * so send DISCONNECT_COPIES copies DISCONNECT_GAP_MS apart; each goes
+ * through the garbler like any other packet. If every copy is lost, the
+ * receiver exits on its idle timeout instead (see net.h).
+ */
+static int send_disconnect(struct xfer *x) {
+    struct packet p;
+    memset(&p, 0, sizeof p);
+    p.type = PKT_DISCONNECT;
+    for (int i = 0; i < DISCONNECT_COPIES; i++) {
+        if (i > 0)
+            nanosleep(&(struct timespec){0, DISCONNECT_GAP_MS * 1000000L}, NULL);
+        p.seq = x->seq++;
+        if (send_pkt(x->fd, &p, (const struct sockaddr *)&x->dst, x->dstlen) < 0)
+            return -1;
+    }
+    printf("sender: sent %d DISCONNECT copies\n", DISCONNECT_COPIES);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     long gap_us = DEFAULT_GAP_US;
     double loss = 0.0;
@@ -482,36 +503,44 @@ int main(int argc, char **argv) {
     };
     int rc = 0;
 
-    if (x.nrecs == 0) {
-        printf("sender: empty file; nothing to send\n");
-        goto out;
+    /* Step 4A: blasts start at 0, M, 2M, ... (blast.h); the last one may be
+     * short. An empty file has no blasts but still gets a DISCONNECT. */
+    uint32_t nblasts = (uint32_t)(((uint64_t)x.nrecs + x.m - 1) / x.m);
+    if (nblasts > 0) {
+        x.blast_buf = malloc((size_t)x.m * x.rec_size);
+        if (!x.blast_buf) {
+            perror("sender: malloc");
+            rc = 1;
+            goto out;
+        }
+    } else {
+        printf("sender: empty file; no blasts to send\n");
     }
-
-    x.blast_buf = malloc((size_t)x.m * x.rec_size);
-    if (!x.blast_buf) {
-        perror("sender: malloc");
-        rc = 1;
-        goto out;
-    }
-
-    /* Step 2A: one blast, starting at record 0.
-     * TODO(Arsh, 4A): loop m_st = 0, M, 2M, ... until the whole file is sent. */
-    uint32_t m_st = 0;
-    uint32_t m_fin = blast_end(m_st, x.m, x.nrecs);
-    if (m_fin + 1 < x.nrecs)
-        printf("sender: file has %u records but one blast is %u; sending only "
-               "the first blast (Step 4A sends the rest)\n", x.nrecs, x.m);
 
     uint64_t t0 = now_ms();
-    if (run_blast(&x, m_st, m_fin) < 0) {
-        rc = 1;
-        goto out;
+    /* 64-bit: m_st + M must not wrap near UINT32_MAX records. */
+    for (uint64_t m_st = 0; m_st < x.nrecs; m_st += x.m) {
+        uint32_t m_fin = blast_end((uint32_t)m_st, x.m, x.nrecs);
+        if (run_blast(&x, (uint32_t)m_st, m_fin) < 0) {
+            rc = 1;
+            goto out;
+        }
     }
-    printf("sender: blast (%u, %u): %u records, %llu resent in %llu round(s), "
-           "%llu DATA packets, %llu ms\n",
-           m_st, m_fin, m_fin - m_st + 1, (unsigned long long)x.recs_resent,
-           (unsigned long long)x.rounds, (unsigned long long)x.data_pkts,
-           (unsigned long long)(now_ms() - t0));
+    uint64_t ms = now_ms() - t0;
+
+    /* Transfer time: end of the handshake to the last empty REC_MISS
+     * (the DISCONNECT copies below are not counted). */
+    printf("sender: done: %llu bytes, %u records in %u blast(s), %llu resent in "
+           "%llu round(s), %llu DATA packets, %llu ms",
+           (unsigned long long)x.file_size, x.nrecs, nblasts,
+           (unsigned long long)x.recs_resent, (unsigned long long)x.rounds,
+           (unsigned long long)x.data_pkts, (unsigned long long)ms);
+    if (ms > 0)
+        printf(", %.2f MB/s", (double)x.file_size / 1e6 / ((double)ms / 1e3));
+    printf("\n");
+
+    if (send_disconnect(&x) < 0)
+        rc = 1;
 
 out:
     garbler_print("sender");
