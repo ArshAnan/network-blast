@@ -11,6 +11,38 @@
 
 #include <sys/socket.h>
 
+/*
+ * Timing shared by sender and receiver (Phase 4). The receiver's linger and
+ * idle timeouts only make sense relative to the sender's retry timer, so
+ * both programs read them from here.
+ */
+
+/* Step 2A/3A-2: the sender re-sends IS_BLAST_OVER if no REC_MISS arrives
+ * within this long. */
+#define BLAST_OVER_RETRY_MS   500
+
+/* Step 1K/4K: after the handshake, the receiver gives up if nothing at all
+ * arrives for this long. Phase 4 also uses it as the fallback when every
+ * DISCONNECT copy is lost. */
+#define IDLE_TIMEOUT_MS       10000
+
+/* Step 4K: after DISCONNECT, the receiver stays this long to answer any
+ * delayed or duplicate IS_BLAST_OVER, then exits. */
+#define LINGER_MS             (2 * BLAST_OVER_RETRY_MS)
+
+/* Step 4A: DISCONNECT has no ACK (the protocol defines none), so the sender
+ * sends this many copies, DISCONNECT_GAP_MS apart. If all of them are lost,
+ * the receiver exits on IDLE_TIMEOUT_MS instead. */
+#define DISCONNECT_COPIES     5
+#define DISCONNECT_GAP_MS     10
+
+_Static_assert(LINGER_MS > BLAST_OVER_RETRY_MS,
+               "linger must outlast at least one IS_BLAST_OVER retry");
+_Static_assert(IDLE_TIMEOUT_MS > LINGER_MS,
+               "idle timeout is the fallback: it must be longer than the linger");
+_Static_assert(IDLE_TIMEOUT_MS > DISCONNECT_COPIES * DISCONNECT_GAP_MS,
+               "the receiver must not idle out while DISCONNECT copies are still coming");
+
 /* Milliseconds / microseconds from a monotonic clock (not wall time). */
 uint64_t now_ms(void);
 uint64_t now_us(void);

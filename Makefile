@@ -39,6 +39,7 @@ unit: bin/test_packet bin/test_blast bin/test_garbler
 e2e: bin/sender bin/receiver
 	sh tests/e2e_single_blast.sh
 	sh tests/e2e_loss.sh
+	sh tests/e2e_full.sh
 
 %.o: %.c $(COMMON_HDR)
 	$(CC) $(CFLAGS) -c -o $@ $<

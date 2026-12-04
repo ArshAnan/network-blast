@@ -9,12 +9,17 @@
  *   -s  garbler seed (default: different every run, and printed)
  *   -v  print every missing range in each REC_MISS (default: the first few)
  *
+ * Serves one transfer, then exits: 0 if every record of the file arrived,
+ * 1 otherwise (Step 4K). It exits after lingering LINGER_MS past the first
+ * DISCONNECT, or, if no DISCONNECT ever arrives, after IDLE_TIMEOUT_MS of
+ * silence (see net.h).
+ *
  * Roadmap (see PLAN.md):
  *   0.4  recvfrom() one packet and print its decoded fields
  *   1K   FILE_HDR -> create file, agree on M, FILE_HDR_ACK   <- done
  *   2K   DATA -> pwrite records, per-blast bitmap                <- done
  *   3K   IS_BLAST_OVER -> REC_MISS ranges                        <- done
- *   4K   multi-blast, DISCONNECT + linger
+ *   4K   multi-blast, DISCONNECT + linger                        <- done
  *   5K   circular buffer + writer thread
  *   6K   statistics + CSV
  */
@@ -34,10 +39,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-/* Step 1K: after the handshake, keep answering duplicate FILE_HDRs; exit
- * if nothing at all arrives for this long. Step 4K reuses this idle timeout. */
-#define IDLE_TIMEOUT_MS 10000
-
 /* Step 2K: a blast arrives as a burst of back-to-back packets. If the
  * socket's receive buffer is too small the kernel drops what does not fit
  * before we can read it, so ask for a big one. The send buffer must hold
@@ -56,8 +57,9 @@ struct session {
     char                    out_path[PATH_MAX];
     uint32_t                nrecs;     /* records in the file */
     struct bitmap           bm;        /* Step 2K: records received in the current blast */
+    uint64_t                recs_done; /* Step 4K: records of the blasts before bm's */
     uint64_t                recs_written;
-    uint64_t                recs_dup;  /* already had it: not written again */
+    uint64_t                recs_dup;  /* already had it (this or an earlier blast): not written again */
     uint64_t                recs_bad;  /* record number past end of file */
 };
 
@@ -178,6 +180,24 @@ static int start_session(struct session *s, const struct packet *p,
     return 0;
 }
 
+/*
+ * Step 4K: move the bitmap forward to the blast starting at m_st, banking
+ * how many records the blast we leave had. The sender only starts a blast
+ * after an empty REC_MISS for the previous one, so the blast we leave is
+ * complete; if it ever were not (or a whole blast were skipped), recs_done
+ * would come up short and file_complete() would say so at the end.
+ * Returns 0, or -1 if the blast does not fit the bitmap.
+ */
+static int move_blast(struct session *s, uint32_t m_st) {
+    s->recs_done += s->bm.count;
+    return bitmap_reset(&s->bm, m_st, blast_end(m_st, s->agreed_m, s->nrecs));
+}
+
+/* Step 4K: every record of the file has arrived. */
+static int file_complete(const struct session *s) {
+    return s->recs_done + s->bm.count == s->nrecs;
+}
+
 static void end_session(struct session *s) {
     bitmap_free(&s->bm);
     close(s->out_fd);
@@ -207,11 +227,11 @@ static int pwrite_full(int fd, const uint8_t *buf, size_t len, off_t off) {
  *
  * Which blast is "current" comes from the record numbers: blasts are
  * aligned to M (see blast.h), so a record from a later blast means the
- * sender has moved on, and the bitmap moves with it.
- * TODO(Kritan, 4K): key the reset on IS_BLAST_OVER's M_st as well.
+ * sender has moved on, and the bitmap moves with it (move_blast(); an
+ * IS_BLAST_OVER for a later blast moves it too, see handle_blast_over()).
  *
- * A record from an earlier blast (a late duplicate) is written again,
- * which is harmless: it holds the same bytes.
+ * A record from an earlier blast is a late duplicate: that blast was
+ * complete before the bitmap left it, so it is counted, not written again.
  * Returns 0, or -1 on a disk error.
  */
 static int handle_data(struct session *s, const struct data_pkt *d) {
@@ -228,17 +248,19 @@ static int handle_data(struct session *s, const struct data_pkt *d) {
             }
 
             uint32_t b_st = blast_start(rn, s->agreed_m);
-            if (b_st > s->bm.m_st)
-                bitmap_reset(&s->bm, b_st, blast_end(b_st, s->agreed_m, s->nrecs));
+            if (b_st > s->bm.m_st && move_blast(s, b_st) < 0) {
+                fprintf(stderr, "receiver: blast at %u does not fit the bitmap\n", b_st);
+                return -1;
+            }
 
-            if (bitmap_test(&s->bm, rn)) {
+            if (b_st < s->bm.m_st || bitmap_test(&s->bm, rn)) {
                 s->recs_dup++;
                 continue;
             }
             uint32_t len = rec_len_in_file(rn, rs, s->hdr.file_size);
             if (pwrite_full(s->out_fd, rec, len, (off_t)rn * rs) < 0)
                 return -1;
-            bitmap_set(&s->bm, rn);   /* no-op for an earlier blast */
+            bitmap_set(&s->bm, rn);
             s->recs_written++;
         }
     }
@@ -285,8 +307,10 @@ static int handle_blast_over(int fd, struct session *s, const struct packet *p) 
 
     uint32_t total = m_fin - m_st + 1, got = total;
     if (m_st >= s->bm.m_st) {
-        if (m_st > s->bm.m_st)
-            bitmap_reset(&s->bm, m_st, m_fin);
+        if (m_st > s->bm.m_st && move_blast(s, m_st) < 0) {
+            fprintf(stderr, "receiver: blast at %u does not fit the bitmap\n", m_st);
+            return -1;
+        }
         int n = bitmap_missing(&s->bm, miss.u.rec_miss.ranges, MAX_MISS_RANGES);
         if (n < 0) {   /* cannot happen while agreed M <= M_MAX */
             fprintf(stderr, "receiver: too many missing ranges for one REC_MISS\n");
@@ -380,16 +404,38 @@ int main(int argc, char **argv) {
     struct session s;
     int have_session = 0;
     char who[INET6_ADDRSTRLEN + 8];
+    int rc = 1;                  /* exit status: 0 only if the file is complete */
+    int lingering = 0;           /* Step 4K: got DISCONNECT, waiting out LINGER_MS */
+    uint64_t linger_until = 0;
+    uint64_t disconnects = 0;    /* DISCONNECT copies received */
 
     for (;;) {
-        /* Before the handshake wait forever; after it, give up when idle. */
-        int r = wait_readable(fd, have_session ? IDLE_TIMEOUT_MS : -1);
+        /* Before the handshake wait forever; after it, give up when idle;
+         * after DISCONNECT, wait only until the linger ends. */
+        int timeout = have_session ? IDLE_TIMEOUT_MS : -1;
+        if (lingering) {
+            uint64_t now = now_ms();
+            if (now >= linger_until) {
+                printf("receiver: linger over; exiting\n");
+                rc = 0;
+                break;
+            }
+            timeout = (int)(linger_until - now);
+        }
+        int r = wait_readable(fd, timeout);
         if (r < 0) {
             perror("receiver: select");
             break;
         }
         if (r == 0) {
+            if (lingering)
+                continue;   /* the check at the top ends the linger */
             printf("receiver: idle for %d s; exiting\n", IDLE_TIMEOUT_MS / 1000);
+            if (file_complete(&s)) {
+                printf("receiver: file complete, but no DISCONNECT arrived "
+                       "(all copies lost?)\n");
+                rc = 0;
+            }
             break;
         }
 
@@ -456,7 +502,24 @@ int main(int argc, char **argv) {
             if (handle_blast_over(fd, &s, &p) < 0)
                 return 1;
             break;
-        /* TODO(Kritan, 4K): DISCONNECT. */
+        case PKT_DISCONNECT:
+            /* Step 4K: the sender got an empty REC_MISS for the last blast.
+             * Stay LINGER_MS to answer delayed or duplicate IS_BLAST_OVERs
+             * (handled above as usual), then exit. Later copies are ignored. */
+            disconnects++;
+            if (lingering)
+                continue;
+            if (!file_complete(&s)) {
+                fprintf(stderr, "receiver: DISCONNECT but only %llu of %u records "
+                        "arrived; exiting\n",
+                        (unsigned long long)(s.recs_done + s.bm.count), s.nrecs);
+                goto done;
+            }
+            lingering = 1;
+            linger_until = now_ms() + LINGER_MS;
+            printf("receiver: DISCONNECT: all %u records arrived; lingering %d ms\n",
+                   s.nrecs, LINGER_MS);
+            break;
         default:
             print_packet("ignoring (not handled yet)", &p);
             break;
@@ -464,13 +527,18 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
 
+done:
     if (have_session) {
-        printf("receiver: %llu records written, %llu duplicates, %llu bad\n",
+        printf("receiver: %llu records written, %llu duplicates, %llu bad, "
+               "%llu DISCONNECT(s)\n",
                (unsigned long long)s.recs_written, (unsigned long long)s.recs_dup,
-               (unsigned long long)s.recs_bad);
+               (unsigned long long)s.recs_bad, (unsigned long long)disconnects);
+        printf("receiver: %s: %llu of %u records\n",
+               file_complete(&s) ? "file complete" : "file INCOMPLETE",
+               (unsigned long long)(s.recs_done + s.bm.count), s.nrecs);
         end_session(&s);
     }
     garbler_print("receiver");
     close(fd);
-    return 0;
+    return rc;
 }

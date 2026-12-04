@@ -3,7 +3,9 @@
 #
 # For each case, starts a receiver, sends one file that fits in a single
 # blast (no loss), and checks that the output file is byte-for-byte equal
-# to the input and that the receiver saw every record of the blast.
+# to the input, that the receiver saw every record of the blast, and that
+# both programs exit 0 on their own (Step 4K: the receiver exits after
+# DISCONNECT instead of being killed).
 #
 # Run with: make e2e   (or: sh tests/e2e_single_blast.sh)
 set -u
@@ -27,6 +29,24 @@ checksum() {
     else md5 -q "$1"; fi
 }
 
+# wait_receiver: wait up to RECV_WAIT_S for the receiver to exit by itself
+# (Step 4K: it exits after DISCONNECT). Sets rrc to its exit status, or 124
+# if it had to be killed.
+RECV_WAIT_S=15     # longer than the receiver's 10 s idle timeout (net.h)
+wait_receiver() {
+    i=0
+    while kill -0 "$RPID" 2>/dev/null && [ "$i" -lt $((RECV_WAIT_S * 10)) ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if kill -0 "$RPID" 2>/dev/null; then
+        kill "$RPID" 2>/dev/null; wait "$RPID" 2>/dev/null; rrc=124
+    else
+        wait "$RPID"; rrc=$?
+    fi
+    RPID=
+}
+
 # run_case <name> <file size in bytes> <rec_size> <M>
 run_case() {
     name=$1 size=$2 rec=$3 m=$4
@@ -40,11 +60,12 @@ run_case() {
     RPID=$!
     "$SENDER" "$in" 127.0.0.1 "$PORT" "$rec" "$m" > "$TMP/$name.send.log" 2>&1
     src=$?
-    kill "$RPID" 2>/dev/null; wait "$RPID" 2>/dev/null; RPID=
+    wait_receiver
 
     nrecs=$(( (size + rec - 1) / rec ))
     ok=1
     [ "$src" -eq 0 ] || ok=0
+    [ "$rrc" -eq 0 ] || ok=0
     [ -f "$out" ] && [ "$(checksum "$in")" = "$(checksum "$out")" ] || ok=0
     if [ "$nrecs" -gt 0 ]; then
         grep -q "have $nrecs of $nrecs records" "$TMP/$name.recv.log" || ok=0
@@ -53,7 +74,7 @@ run_case() {
     if [ "$ok" -eq 1 ]; then
         echo "PASS  $name ($size bytes, rec $rec, M $m, $nrecs records)"
     else
-        echo "FAIL  $name ($size bytes, rec $rec, M $m, $nrecs records; sender exit $src)"
+        echo "FAIL  $name ($size bytes, rec $rec, M $m, $nrecs records; sender exit $src, receiver exit $rrc)"
         echo "----- sender log";   cat "$TMP/$name.send.log"
         echo "----- receiver log"; cat "$TMP/$name.recv.log"
         failures=$((failures + 1))

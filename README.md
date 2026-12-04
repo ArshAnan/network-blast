@@ -22,6 +22,7 @@ tests/test_blast.c  unit tests for blast.c
 tests/test_garbler.c unit tests for the garbler
 tests/e2e_single_blast.sh  sender -> receiver over loopback, compares md5
 tests/e2e_loss.sh   same, with the garbler dropping packets on both sides
+tests/e2e_full.sh   whole multi-blast files (10-15 MB), DISCONNECT and its fallback
 ```
 
 ## Build and run
@@ -30,7 +31,7 @@ tests/e2e_loss.sh   same, with the garbler dropping packets on both sides
 make            # builds bin/sender and bin/receiver
 make test       # unit tests + end-to-end test
 make unit       # unit tests only
-make e2e        # end-to-end transfers over 127.0.0.1, without and with packet loss
+make e2e        # end-to-end transfers over 127.0.0.1: single blast, with loss, whole files
 make clean
 ```
 
@@ -55,3 +56,14 @@ The receiver prints each REC_MISS it sends: how many records of the blast it has
 missing ranges (the first 10, or all of them with `-v`). The sender resends exactly those
 records, packing short ranges together into DATA packets, and asks again until nothing
 is missing (Step 3A-2). It prints each round and a summary when the blast is complete.
+
+The sender sends the file blast after blast (records 0..M-1, M..2M-1, ...), each one
+until its REC_MISS comes back empty, then prints a summary with the transfer time and
+throughput (end of the handshake to the last empty REC_MISS) and sends `DISCONNECT`
+(Step 4A). DISCONNECT has no ACK, so it goes out 5 times, 10 ms apart.
+
+The receiver serves one transfer and then exits (Step 4K). After the first DISCONNECT
+it lingers 1 s to answer any late `IS_BLAST_OVER`, then exits. If every DISCONNECT copy
+is lost, it exits after 10 s of silence instead. Its exit status is 0 only if every
+record of the file arrived; it prints `file complete` or `file INCOMPLETE` either way.
+The timing constants are in `common/net.h`.
