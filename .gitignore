@@ -2,10 +2,9 @@
 *.o
 /bin/
 
-# Test files and experiment output
+# Test files (experiment results in results/ are kept)
 *.bin
 *.out
-results/*.csv
 
 # Editors / OS
 .DS_Store
