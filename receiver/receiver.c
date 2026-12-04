@@ -1,16 +1,18 @@
 /*
  * receiver.c — BLAST receiver. Owner: Kritan
  *
- * Usage: receiver [-v] [-m max_M] [-d out_dir] [-p loss] [-s seed] <port>
+ * Usage: receiver [-v] [-m max_M] [-d out_dir] [-p loss] [-s seed] [-W write_us] <port>
  *   -m  largest blast this receiver accepts (default M_MAX); the agreed M
  *       is min(sender's proposed M, max_M)
  *   -d  directory to write the received file into (default ".")
  *   -p  garbler: drop each outgoing packet with this probability (default 0)
  *   -s  garbler seed (default: different every run, and printed)
  *   -v  print every missing range in each REC_MISS (default: the first few)
+ *   -W  writer delay per disk write in microseconds (default 0); makes the
+ *       writer thread slower than the network, to test the buffer filling up
  *
- * Serves one transfer, then exits: 0 if every record of the file arrived,
- * 1 otherwise (Step 4K). It exits after lingering LINGER_MS past the first
+ * Serves one transfer, then exits: 0 if every record of the file arrived
+ * and was written to disk, 1 otherwise (Steps 4K, 5K). It exits after lingering LINGER_MS past the first
  * DISCONNECT, or, if no DISCONNECT ever arrives, after IDLE_TIMEOUT_MS of
  * silence (see net.h).
  *
@@ -20,19 +22,26 @@
  *   2K   DATA -> pwrite records, per-blast bitmap                <- done
  *   3K   IS_BLAST_OVER -> REC_MISS ranges                        <- done
  *   4K   multi-blast, DISCONNECT + linger                        <- done
- *   5K   circular buffer + writer thread
+ *   5K   circular buffer + writer thread                         <- done
+ *
+ * Threads (Step 5K): the main thread does all the networking and puts each
+ * new record into the record buffer B' (recbuf.h); a writer thread flushes
+ * runs of consecutive records from B' to disk in file order. Only the main
+ * thread ever sends or receives packets.
  *   6K   statistics + CSV
  */
 #include "blast.h"
 #include "garbler.h"
 #include "net.h"
 #include "packet.h"
+#include "recbuf.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,13 +67,29 @@ struct session {
     uint32_t                nrecs;     /* records in the file */
     struct bitmap           bm;        /* Step 2K: records received in the current blast */
     uint64_t                recs_done; /* Step 4K: records of the blasts before bm's */
-    uint64_t                recs_written;
-    uint64_t                recs_dup;  /* already had it (this or an earlier blast): not written again */
+    uint64_t                recs_dup;  /* already had it (this or an earlier blast): not stored again */
     uint64_t                recs_bad;  /* record number past end of file */
+
+    /* Step 5K: the record buffer B' and the writer thread. Fields marked
+     * (mu) are shared with the writer: hold mu to touch them. */
+    struct recbuf           rb;        /* 2 blasts of records */
+    pthread_t               writer;
+    int                     writer_running;
+    pthread_mutex_t         mu;
+    pthread_cond_t          data_cv;   /* main -> writer: records stored, or stop */
+    pthread_cond_t          space_cv;  /* writer -> main: slots flushed, or error */
+    uint32_t                flushed;   /* (mu) records [0, flushed) are on disk */
+    int                     stop;      /* (mu) main -> writer: flush what you can, then quit */
+    int                     write_err; /* (mu) writer -> main: pwrite failed */
+    unsigned                write_delay_us;  /* -W */
+    uint64_t                space_waits;     /* times main waited for a free slot */
 };
 
+static void *writer_main(void *arg);
+
 static void usage(const char *prog) {
-    fprintf(stderr, "usage: %s [-v] [-m max_M] [-d out_dir] [-p loss] [-s seed] <port>\n", prog);
+    fprintf(stderr, "usage: %s [-v] [-m max_M] [-d out_dir] [-p loss] [-s seed] "
+            "[-W write_us] <port>\n", prog);
     exit(1);
 }
 
@@ -133,7 +158,7 @@ static int send_file_hdr_ack(int fd, const struct session *s) {
  */
 static int start_session(struct session *s, const struct packet *p,
                          const struct sockaddr_storage *from, socklen_t fromlen,
-                         const char *out_dir, uint16_t max_m) {
+                         const char *out_dir, uint16_t max_m, unsigned write_us) {
     const struct file_hdr *h = &p->u.file_hdr;
 
     if (!filename_safe(h->filename)) {
@@ -177,6 +202,27 @@ static int start_session(struct session *s, const struct packet *p,
     }
     if (s->nrecs > 0)
         bitmap_reset(&s->bm, 0, blast_end(0, s->agreed_m, s->nrecs));
+
+    /* Step 5K: the record buffer and the writer thread that empties it. */
+    s->write_delay_us = write_us;
+    if (recbuf_init(&s->rb, s->agreed_m, h->rec_size) < 0) {
+        perror("receiver: record buffer");
+        close(s->out_fd);
+        return -1;
+    }
+    if (pthread_mutex_init(&s->mu, NULL) || pthread_cond_init(&s->data_cv, NULL) ||
+        pthread_cond_init(&s->space_cv, NULL)) {
+        fprintf(stderr, "receiver: cannot create mutex/condition variables\n");
+        close(s->out_fd);
+        return -1;
+    }
+    int err = pthread_create(&s->writer, NULL, writer_main, s);
+    if (err) {
+        fprintf(stderr, "receiver: pthread_create: %s\n", strerror(err));
+        close(s->out_fd);
+        return -1;
+    }
+    s->writer_running = 1;
     return 0;
 }
 
@@ -185,7 +231,7 @@ static int start_session(struct session *s, const struct packet *p,
  * how many records the blast we leave had. The sender only starts a blast
  * after an empty REC_MISS for the previous one, so the blast we leave is
  * complete; if it ever were not (or a whole blast were skipped), recs_done
- * would come up short and file_complete() would say so at the end.
+ * would come up short and all_received() would say so at the end.
  * Returns 0, or -1 if the blast does not fit the bitmap.
  */
 static int move_blast(struct session *s, uint32_t m_st) {
@@ -193,13 +239,15 @@ static int move_blast(struct session *s, uint32_t m_st) {
     return bitmap_reset(&s->bm, m_st, blast_end(m_st, s->agreed_m, s->nrecs));
 }
 
-/* Step 4K: every record of the file has arrived. */
-static int file_complete(const struct session *s) {
+/* Step 4K: every record of the file has arrived (it may not all be on
+ * disk yet: see finish_writer()). */
+static int all_received(const struct session *s) {
     return s->recs_done + s->bm.count == s->nrecs;
 }
 
 static void end_session(struct session *s) {
     bitmap_free(&s->bm);
+    recbuf_free(&s->rb);
     close(s->out_fd);
 }
 
@@ -221,9 +269,91 @@ static int pwrite_full(int fd, const uint8_t *buf, size_t len, off_t off) {
 }
 
 /*
- * Step 2K: write every record of a DATA packet at rec_no * rec_size and
- * mark it in the current blast's bitmap. Records are written in place, so
- * the order they arrive in does not matter.
+ * Step 5K: the writer thread. Writes the run of consecutive records the
+ * buffer holds starting at `flushed`, in one pwrite(), then empties their
+ * slots and wakes the main thread, which may be waiting for one of them.
+ * At a gap (a record not received yet) it waits for the main thread. The
+ * run never crosses the end of the slot array, so it is one block of
+ * memory; a partial last record is written at its real length.
+ *
+ * On stop it flushes whatever consecutive records it can and returns, so
+ * a complete transfer ends with everything on disk. The bytes are written
+ * without the lock: the slots stay full until afterwards, and the main
+ * thread never writes into a full slot.
+ */
+static void *writer_main(void *arg) {
+    struct session *s = arg;
+    const uint16_t rs = s->hdr.rec_size;
+
+    pthread_mutex_lock(&s->mu);
+    while (s->flushed < s->nrecs) {
+        uint32_t st = s->flushed;
+        uint32_t n = recbuf_run(&s->rb, st, s->nrecs - st);
+        if (n == 0) {
+            if (s->stop)
+                break;
+            pthread_cond_wait(&s->data_cv, &s->mu);
+            continue;
+        }
+        pthread_mutex_unlock(&s->mu);
+
+        uint64_t off = (uint64_t)st * rs;
+        uint64_t end = (uint64_t)(st + n) * rs;
+        if (end > s->hdr.file_size)
+            end = s->hdr.file_size;   /* partial last record */
+        int rc = pwrite_full(s->out_fd, recbuf_ptr(&s->rb, st), (size_t)(end - off), (off_t)off);
+        if (s->write_delay_us)
+            nanosleep(&(struct timespec){(time_t)(s->write_delay_us / 1000000),
+                                         (long)(s->write_delay_us % 1000000) * 1000}, NULL);
+
+        pthread_mutex_lock(&s->mu);
+        if (rc < 0) {
+            s->write_err = 1;
+            pthread_cond_broadcast(&s->space_cv);
+            break;
+        }
+        for (uint32_t i = 0; i < n; i++)
+            recbuf_empty(&s->rb, st + i);
+        s->flushed = st + n;
+        pthread_cond_broadcast(&s->space_cv);
+    }
+    pthread_mutex_unlock(&s->mu);
+    return NULL;
+}
+
+/* Step 5K: tell the writer to finish (flush what it can) and wait for it.
+ * Returns 1 if every record is on disk. */
+static int finish_writer(struct session *s) {
+    if (s->writer_running) {
+        pthread_mutex_lock(&s->mu);
+        s->stop = 1;
+        pthread_cond_signal(&s->data_cv);
+        pthread_mutex_unlock(&s->mu);
+        pthread_join(s->writer, NULL);
+        s->writer_running = 0;
+    }
+    return s->flushed == s->nrecs && !s->write_err;
+}
+
+/* Step 5K: has the writer hit a disk error? */
+static int writer_failed(struct session *s) {
+    pthread_mutex_lock(&s->mu);
+    int e = s->write_err;
+    pthread_mutex_unlock(&s->mu);
+    return e;
+}
+
+/*
+ * Step 2K/5K: store every new record of a DATA packet in its slot of the
+ * record buffer and mark it in the current blast's bitmap; the writer
+ * thread puts it on disk at rec_no * rec_size. The order records arrive
+ * in does not matter.
+ *
+ * If a record's slot still holds an unflushed record from two blasts back,
+ * wait for the writer to flush it. That cannot hang: every record before
+ * the current blast has arrived (recs_done == bm.m_st, checked first), so
+ * the writer can always get past the old record. With two blasts of slots
+ * the wait is rare: the writer is never more than one blast behind.
  *
  * Which blast is "current" comes from the record numbers: blasts are
  * aligned to M (see blast.h), so a record from a later blast means the
@@ -232,13 +362,15 @@ static int pwrite_full(int fd, const uint8_t *buf, size_t len, off_t off) {
  *
  * A record from an earlier blast is a late duplicate: that blast was
  * complete before the bitmap left it, so it is counted, not written again.
- * Returns 0, or -1 on a disk error.
+ * Returns 0, or -1 on a disk error or an impossible state.
  */
 static int handle_data(struct session *s, const struct data_pkt *d) {
     const uint16_t rs = s->hdr.rec_size;
     const uint8_t *rec = d->records;
+    int stored = 0, rc = 0;
 
-    for (int i = 0; i < d->nseg; i++) {
+    pthread_mutex_lock(&s->mu);
+    for (int i = 0; i < d->nseg && rc == 0; i++) {
         /* 64-bit loop variable: end_rec may be UINT32_MAX. */
         for (uint64_t r = d->seg[i].st_rec; r <= d->seg[i].end_rec; r++, rec += rs) {
             uint32_t rn = (uint32_t)r;
@@ -250,21 +382,42 @@ static int handle_data(struct session *s, const struct data_pkt *d) {
             uint32_t b_st = blast_start(rn, s->agreed_m);
             if (b_st > s->bm.m_st && move_blast(s, b_st) < 0) {
                 fprintf(stderr, "receiver: blast at %u does not fit the bitmap\n", b_st);
-                return -1;
+                rc = -1;
+                break;
             }
 
             if (b_st < s->bm.m_st || bitmap_test(&s->bm, rn)) {
                 s->recs_dup++;
                 continue;
             }
-            uint32_t len = rec_len_in_file(rn, rs, s->hdr.file_size);
-            if (pwrite_full(s->out_fd, rec, len, (off_t)rn * rs) < 0)
-                return -1;
+
+            if (recbuf_busy(&s->rb, rn)) {
+                if (s->recs_done != s->bm.m_st) {
+                    fprintf(stderr, "receiver: records before blast %u are missing; "
+                            "cannot reuse their slots\n", s->bm.m_st);
+                    rc = -1;
+                    break;
+                }
+                s->space_waits++;
+                if (stored)
+                    pthread_cond_signal(&s->data_cv);   /* let the writer see what we stored */
+                while (recbuf_busy(&s->rb, rn) && !s->write_err)
+                    pthread_cond_wait(&s->space_cv, &s->mu);
+                if (s->write_err) {
+                    rc = -1;
+                    break;
+                }
+            }
+            memcpy(recbuf_ptr(&s->rb, rn), rec, rs);
+            recbuf_fill(&s->rb, rn);
             bitmap_set(&s->bm, rn);
-            s->recs_written++;
+            stored++;
         }
     }
-    return 0;
+    if (stored)
+        pthread_cond_signal(&s->data_cv);
+    pthread_mutex_unlock(&s->mu);
+    return rc;
 }
 
 /* Step 3K: how many missing ranges to print per REC_MISS without -v. */
@@ -338,11 +491,13 @@ int main(int argc, char **argv) {
     int max_m = M_MAX;
     double loss = 0.0;
     uint64_t seed = garbler_default_seed();
+    long write_us = 0;
     int opt;
 
-    while ((opt = getopt(argc, argv, "vm:d:p:s:")) != -1) {
+    while ((opt = getopt(argc, argv, "vm:d:p:s:W:")) != -1) {
         switch (opt) {
         case 'v': verbose = 1; break;
+        case 'W': write_us = strtol(optarg, NULL, 10); break;
         case 'm': max_m = atoi(optarg); break;
         case 'd': out_dir = optarg; break;
         case 'p':
@@ -367,6 +522,10 @@ int main(int argc, char **argv) {
     int port = atoi(argv[optind]);
     if (port <= 0 || port > 65535) {
         fprintf(stderr, "port must be 1-65535\n");
+        return 1;
+    }
+    if (write_us < 0 || write_us > 1000000) {
+        fprintf(stderr, "write_us must be in [0, 1000000]\n");
         return 1;
     }
     if (max_m < M_MIN || max_m > M_MAX) {
@@ -431,8 +590,8 @@ int main(int argc, char **argv) {
             if (lingering)
                 continue;   /* the check at the top ends the linger */
             printf("receiver: idle for %d s; exiting\n", IDLE_TIMEOUT_MS / 1000);
-            if (file_complete(&s)) {
-                printf("receiver: file complete, but no DISCONNECT arrived "
+            if (all_received(&s)) {
+                printf("receiver: all records arrived, but no DISCONNECT arrived "
                        "(all copies lost?)\n");
                 rc = 0;
             }
@@ -458,7 +617,8 @@ int main(int argc, char **argv) {
                 continue;
             }
             print_packet("got", &p);
-            int rc = start_session(&s, &p, &from, fromlen, out_dir, (uint16_t)max_m);
+            int rc = start_session(&s, &p, &from, fromlen, out_dir, (uint16_t)max_m,
+                                   (unsigned)write_us);
             if (rc < 0)
                 return 1;
             if (rc > 0)
@@ -499,6 +659,8 @@ int main(int argc, char **argv) {
                 return 1;
             continue;   /* one per packet: skip the fflush below */
         case PKT_IS_BLAST_OVER:
+            if (writer_failed(&s))
+                goto done;      /* Step 5K: a disk write failed: give up */
             if (handle_blast_over(fd, &s, &p) < 0)
                 return 1;
             break;
@@ -509,7 +671,7 @@ int main(int argc, char **argv) {
             disconnects++;
             if (lingering)
                 continue;
-            if (!file_complete(&s)) {
+            if (!all_received(&s)) {
                 fprintf(stderr, "receiver: DISCONNECT but only %llu of %u records "
                         "arrived; exiting\n",
                         (unsigned long long)(s.recs_done + s.bm.count), s.nrecs);
@@ -529,13 +691,20 @@ int main(int argc, char **argv) {
 
 done:
     if (have_session) {
-        printf("receiver: %llu records written, %llu duplicates, %llu bad, "
-               "%llu DISCONNECT(s)\n",
-               (unsigned long long)s.recs_written, (unsigned long long)s.recs_dup,
-               (unsigned long long)s.recs_bad, (unsigned long long)disconnects);
-        printf("receiver: %s: %llu of %u records\n",
-               file_complete(&s) ? "file complete" : "file INCOMPLETE",
-               (unsigned long long)(s.recs_done + s.bm.count), s.nrecs);
+        /* Step 5K: "complete" means every record arrived AND is on disk. */
+        int on_disk = finish_writer(&s);
+        int complete = all_received(&s) && on_disk;
+        if (!complete)
+            rc = 1;
+        printf("receiver: %u records written, %llu duplicates, %llu bad, "
+               "%llu DISCONNECT(s), waited for a free slot %llu time(s)%s\n",
+               s.flushed, (unsigned long long)s.recs_dup,
+               (unsigned long long)s.recs_bad, (unsigned long long)disconnects,
+               (unsigned long long)s.space_waits,
+               s.write_err ? ", DISK WRITE FAILED" : "");
+        printf("receiver: %s: %llu of %u records received, %u on disk\n",
+               complete ? "file complete" : "file INCOMPLETE",
+               (unsigned long long)(s.recs_done + s.bm.count), s.nrecs, s.flushed);
         end_session(&s);
     }
     garbler_print("receiver");
