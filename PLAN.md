@@ -100,14 +100,14 @@ What the project PDF still needs from us: (1) throughput measured at various pac
 
 Pilot (Linux, loopback, 12 MB, rec 1024, M 5000, 500 ms timeout, garbler on both sides): p = 1–10% → 287–320 MB/s with 0 IS_BLAST_OVER timeouts; p = 20% → 2.6 MB/s (9 timeouts); 30% → 1.6 MB/s; 50% → 0.19 MB/s (126 timeouts, 64 s). The whole transfer takes ~40 ms, so a single 500 ms timeout costs 12× the transfer itself. Near the cliff a run either has no timeouts or several, so we need more runs there and should plot medians with min–max, not a mean of 3.
 
-- [ ] **7.0 Fix the experiment setup** and write it in the report.
+- [x] **7.0 Fix the experiment setup** and write it in the report.
   - Run on **Linux** (the PDF requires it; macOS socket buffers behave differently). Record CPU, kernel, `net.core.rmem_max`, and that it is loopback (127.0.0.1), not two machines.
   - Garbler on **both** sides with the same p and different seeds (the network can drop any packet, data or control).
   - Main curve: one 12 MB random file (PDF: 10–15 MB), rec size 1024, M 5000, `-g 50`.
   *Done when:* these are written at the top of `run_experiments.sh`.
-- [ ] **7.1 (recommended) Make the IS_BLAST_OVER timeout a flag.** Add `-t <ms>` to the sender (default `BLAST_OVER_RETRY_MS` = 500) and to the receiver (linger = 2 × t). This lets us run a second series with a short timeout (e.g. 50 ms) to show the cliff is the timeout, not the protocol.
+- [x] **7.1 (recommended) Make the IS_BLAST_OVER timeout a flag.** Add `-t <ms>` to the sender (default `BLAST_OVER_RETRY_MS` = 500) and to the receiver (linger = 2 × t). This lets us run a second series with a short timeout (e.g. 50 ms) to show the cliff is the timeout, not the protocol.
   *Done when:* `make test` passes and a 12 MB run at p = 20% with `-t 50` has a matching md5.
-- [ ] **7.2 `run_experiments.sh`.**
+- [x] **7.2 `run_experiments.sh`.**
   - Build, create the test file once, save its md5.
   - p = 0, 1, 2, 5, 10, 15, 20, 25, 30, 40, 50%. 5 runs per p; 10 runs at 15–30% (where results are bimodal).
   - Each run: a fresh output dir and port; start the receiver (`-p`, `-s`, `-c results/receiver.csv`), wait 0.2 s, run the sender (`-p`, `-s`, `-c results/sender.csv`), wait for the receiver.
@@ -115,18 +115,20 @@ Pilot (Linux, loopback, 12 MB, rec 1024, M 5000, 500 ms timeout, garbler on both
   - After every run check both exit codes and the md5; log `p, run, seeds, md5_ok, exit codes` to `results/runs.log`. Kill a stray receiver if the sender fails.
   - If 7.1 is done, run the same sweep again with `-t 50` (add a `timeout_ms` column or separate CSVs).
   - Expect ~10–15 min per 500 ms series (each 50% run takes ~65 s).
+  - `APPEND=1` with `RUN_FROM`/`RUN_TO` splits a sweep into pieces or resumes one (seeds depend only on p and the run number).
   *Done when:* every planned run is logged, every md5 matches, and the CSVs have one row per run.
-- [ ] **7.3 `plot_results.py`** (Python + matplotlib, reads only the CSVs).
+- [x] **7.3 `plot_results.py`** (Python + matplotlib, reads only the CSVs).
   - **Fig. 1 (required): throughput vs. loss rate.** Median per p with min–max bars, each run as a faint dot, **log y-axis** (values span 0.2–320 MB/s), one line per timeout series.
   - Fig. 2: IS_BLAST_OVER timeouts and records retransmitted vs. p (explains the cliff).
   - `results/summary.csv` + a markdown table, per p: runs, median/mean/min/max throughput, packets sent, packets lost (sender + receiver garbler drops), records resent, timeouts.
   *Done when:* the PNGs and the summary table are produced from a clean run of the script.
-- [ ] **7.4 Sanity-check the numbers** before writing them up.
+- [x] **7.4 Sanity-check the numbers** before writing them up.
   - p = 0 should sit near the pacing ceiling: 16 KB per 50 µs ≈ 327 MB/s. Say in the report that this, not the network, limits the flat part of the curve.
   - Measured drop rate (`pkts_dropped / pkts_sent`) ≈ p on each side.
   - `ok = 1` and `complete = 1` in every row.
   - Optional: kernel drops = sender DATA sent − garbler drops vs. receiver DATA received.
   *Done when:* any surprise is explained or fixed and re-run.
+  *Result:* 150/150 runs complete with matching md5, 0 bad records; p = 0 at 322–325 MB/s (98–99% of the 328 MB/s pacing limit) with 0 retransmissions; measured loss within ±0.6 points of p.
 - [ ] **7.5 Write the report** (final PDF). Sections mapped to the PDF:
   1. Overview: BLAST, its 3 phases, why UDP instead of TCP.
   2. Packet formats: one table per type (fields, sizes, network byte order, segment list, REC_MISS ranges).

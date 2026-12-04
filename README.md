@@ -27,6 +27,9 @@ tests/e2e_single_blast.sh  sender -> receiver over loopback, compares md5
 tests/e2e_loss.sh   same, with the garbler dropping packets on both sides
 tests/e2e_full.sh   whole multi-blast files (10-15 MB), DISCONNECT and its fallback
 tests/e2e_async.sh  slow disk reader / writer (-D / -W) with loss: buffers B'
+run_experiments.sh  Phase 7 sweep: throughput at each loss rate, md5 per run
+plot_results.py     Phase 7 graphs and tables from the sweep's CSVs
+results/            the sweep we report (CSVs, env.txt, PNGs, summary tables)
 ```
 
 ## Build and run
@@ -41,8 +44,8 @@ make clean
 ```
 
 ```bash
-./bin/receiver [-v] [-m max_M] [-d out_dir] [-p loss] [-s seed] [-W write_us] [-c csv] <port>
-./bin/sender [-g gap_us] [-D read_us] [-p loss] [-s seed] [-c csv] <file> <host> <port> <rec_size> <M>
+./bin/receiver [-v] [-m max_M] [-d out_dir] [-t retry_ms] [-p loss] [-s seed] [-W write_us] [-c csv] <port>
+./bin/sender [-g gap_us] [-D read_us] [-t retry_ms] [-p loss] [-s seed] [-c csv] <file> <host> <port> <rec_size> <M>
 ```
 
 `-g` sets the gap between DATA packets in microseconds (default 50, `0` = no pacing).
@@ -72,6 +75,10 @@ it lingers 1 s to answer any late `IS_BLAST_OVER`, then exits. If every DISCONNE
 is lost, it exits after 10 s of silence instead. Its exit status is 0 only if every
 record of the file arrived; it prints `file complete` or `file INCOMPLETE` either way.
 The timing constants are in `common/net.h`.
+
+`-t` (Step 7.1) sets the IS_BLAST_OVER retry: the sender re-sends IS_BLAST_OVER after
+that many ms without a REC_MISS (default 500, range 1-4000), and the receiver lingers
+2 x `-t` after DISCONNECT. Give both programs the same value.
 
 Both programs use two threads around a record buffer B' that holds two blasts (Phase 5,
 `common/recbuf.h`). In the sender, a disk-reader thread reads the file into B' and the
@@ -121,3 +128,41 @@ programs time the transfer slightly differently:
 
 Neither includes the handshake, so a lost FILE_HDR or FILE_HDR_ACK does not change the
 throughput (the sender records it separately as `handshake_ms`).
+
+## Experiments (Phase 7)
+
+`run_experiments.sh` sends a 12 MB random file at p = 0, 1, 2, 5, 10, 15, 20, 25, 30, 40
+and 50% (garbler on both sides), 5 runs per p and 10 at 15-30%, once with the default
+500 ms IS_BLAST_OVER timeout and once with `-t 50`. Every run starts a fresh receiver and
+checks both exit codes and the md5. Seeds depend only on p and the run number, so any
+run can be repeated, and both timeouts see exactly the same packet losses.
+
+```bash
+make
+sh run_experiments.sh                 # ~13 min on Linux; writes results/
+python3 plot_results.py               # results/*.png, summary.md, per_run.md
+```
+
+A sweep can be split up or resumed into the same directory, e.g.
+`APPEND=1 TIMEOUTS=500 LOSS=0.5 RUN_FROM=3 RUN_TO=5 sh run_experiments.sh`.
+`LOSS`, `RUNS`, `RUNS_CLIFF`, `CLIFF`, `TIMEOUTS`, `SIZE`, `REC`, `M` and `GAP` can be
+overridden the same way. `results/env.txt` records the machine and every piece run.
+
+Results in `results/` (Ubuntu 22.04 VM, loopback, rec 1024, M 5000; 150 runs, all md5 ok):
+
+![Throughput vs. loss](results/throughput_vs_loss.png)
+
+- Up to 2% loss, median throughput stays at 314-324 MB/s, 96-99% of the sender's pacing limit
+  (16 x 1024 bytes every 50 us = 328 MB/s). Losses there are repaired in one
+  retransmission round and never trigger an IS_BLAST_OVER timeout.
+- Once an IS_BLAST_OVER or its REC_MISS is lost, the sender waits a full timeout. A
+  clean transfer takes ~40 ms, so one 500 ms timeout costs 12 times the transfer. From
+  10% loss on, 95-99% of the transfer time is spent waiting out timeouts
+  (`results/timeouts_retransmits.png`), and the median drops to 11 MB/s at 10% and
+  0.26 MB/s at 50%.
+- With `-t 50` the same losses cost a tenth of the wait: 79 MB/s at 10%, 2.3 MB/s at 50%,
+  roughly 7-9x the 500 ms series. Near 5-15% a run either has no timeouts or several,
+  which is why single runs spread so widely there.
+
+Full numbers: `results/summary.md` (per loss rate) and `results/per_run.md` (every run).
+
